@@ -1,0 +1,33 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["1.101", stable]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component rustfmt,clippy
+      - run: rustup default ${{ matrix.rust }}
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets -- -D warnings
+      # Compiles small programs with rustc and with ftlr, and compares what they do.
+      - run: cargo test --release
+      # What people install, on a package that is not in the tests.
+      - run: cargo install --profile dist --path crates/cargo-ftlr
+      - run: |
+          cargo new --name hello "$RUNNER_TEMP/hello"
+          cd "$RUNNER_TEMP/hello"
+          cargo add serde --features derive
+          cargo add serde_json
+          echo '#[derive(serde::Serialize)] struct A { b: u8 } fn main() { println!("{}", serde_json::to_string(&A { b: 5 }).unwrap()); }' > src/main.rs
+          test "$(cargo ftlr run)" = '{"b":5}'

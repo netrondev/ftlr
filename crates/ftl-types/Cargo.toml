@@ -1,0 +1,13 @@
+[package]
+name = "ftl-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ftl-syntax = { path = "../ftl-syntax" }
+ftl-alloc = { path = "../ftl-alloc" }
+ftl-expand = { path = "../ftl-expand" }
+ftl-resolve = { path = "../ftl-resolve" }

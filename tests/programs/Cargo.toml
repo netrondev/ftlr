@@ -1,0 +1,17 @@
+# Programs that have to do the same with ftlr as with rustc: `cargo test -p cargo-ftlr` compares them.
+# Most were made for something that ftlr once got wrong.
+[package]
+name = "programs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+of_2018 = { path = "of_2018" }
+of_macros = { path = "of_macros" }
+
+# Not a member: it is built by two compilers.
+[workspace]
+
+[profile.dev]
+debug = false

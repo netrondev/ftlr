@@ -1,0 +1,20 @@
+[package]
+name = "rustc_codegen_ftl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["dylib"]
+test = false
+doctest = false
+
+[dependencies]
+ftl-ir = { path = "../ftl-ir" }
+ftl-opt = { path = "../ftl-opt" }
+ftl-x64 = { path = "../ftl-x64" }
+
+[package.metadata.rust-analyzer]
+rustc_private = true

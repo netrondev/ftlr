@@ -1,0 +1,4 @@
+fn item() -> (&'static str, u32) { (file!().rsplit('/').next().unwrap(), line!()) }
+
+fn location() -> String { let l = std::panic::Location::caller(); format!("{}:{}:{}", l.file().rsplit('/').next().unwrap(), l.line(), l.column()) }
+macro_rules! here { () => { (file!().rsplit('/').next().unwrap(), line!()) } }

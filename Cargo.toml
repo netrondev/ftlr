@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/cargo-ftlr", "crates/ftl-alloc", "crates/ftl-expand", "crates/ftl-ir", "crates/ftl-lower", "crates/ftl-resolve", "crates/ftl-opt", "crates/ftl-syntax", "crates/ftl-types", "crates/ftl-x64", "crates/rustc-names", "crates/rustc_codegen_ftl"]
+# The other two need the internals of rustc: a nightly with `rustc-dev`.
+default-members = ["crates/cargo-ftlr", "crates/ftl-alloc", "crates/ftl-expand", "crates/ftl-ir", "crates/ftl-lower", "crates/ftl-resolve", "crates/ftl-opt", "crates/ftl-syntax", "crates/ftl-types", "crates/ftl-x64"]
+exclude = ["tests/programs", "tests/foreign", "tests/tested"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/netrondev/ftlr"
+
+[profile.release]
+debug = 1
+
+# What is given to others: slower to build, faster to run.
+[profile.dist]
+inherits = "release"
+debug = false
+lto = "fat"
+codegen-units = 1

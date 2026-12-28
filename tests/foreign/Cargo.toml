@@ -1,0 +1,11 @@
+# A library for C, compiled with rustc and with ftlr by `crates/cargo-ftlr/tests/foreign.rs`.
+[package]
+name = "foreign"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[workspace]

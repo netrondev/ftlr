@@ -1,0 +1,14 @@
+[package]
+name = "ftl-x64"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ftl-ir = { path = "../ftl-ir" }
+object = { version = "0.37", default-features = false, features = ["write_core", "elf", "std"] }
+
+[dev-dependencies]
+ftl-opt = { path = "../ftl-opt" }

@@ -1,0 +1,178 @@
+crate addr2line 2018 vendor/addr2line-0.27.1/src/lib.rs
+cfg feature="alloc"
+cfg feature="core"
+cfg feature="rustc-dep-of-std"
+uses gimli gimli
+uses alloc rustc_std_workspace_alloc
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=0.27.1
+crate adler2 2021 vendor/adler2-2.0.1/src/lib.rs
+cfg feature="core"
+cfg feature="rustc-dep-of-std"
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=2.0.1
+crate alloc 2024 alloc/src/lib.rs
+uses compiler_builtins compiler_builtins
+uses core core
+env CARGO_PKG_VERSION=0.0.0
+crate cfg_if 2018 vendor/cfg-if-1.0.4/src/lib.rs
+cfg feature="core"
+cfg feature="rustc-dep-of-std"
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=1.0.4
+crate compiler_builtins 2024 compiler-builtins/compiler-builtins/src/lib.rs
+cfg feature="arch"
+cfg feature="compiler-builtins"
+cfg feature="default"
+cfg feature="unmangled-names"
+uses core core
+cfg intrinsics_enabled
+cfg optimizations_enabled
+cfg f16_enabled
+cfg f128_enabled
+cfg mem_unaligned
+env CARGO_PKG_VERSION=0.1.160
+crate core 2024 core/src/lib.rs
+env CARGO_PKG_VERSION=0.0.0
+crate getopts 2021 vendor/getopts-0.2.24/src/lib.rs
+cfg feature="core"
+cfg feature="rustc-dep-of-std"
+cfg feature="std"
+uses core rustc_std_workspace_core
+uses std rustc_std_workspace_std
+env CARGO_PKG_VERSION=0.2.24
+crate gimli 2024 vendor/gimli-0.34.0/src/lib.rs
+cfg feature="read"
+cfg feature="read-core"
+cfg feature="rustc-dep-of-std"
+uses alloc rustc_std_workspace_alloc
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=0.34.0
+crate hashbrown 2024 vendor/hashbrown-0.17.1/src/lib.rs
+cfg feature="alloc"
+cfg feature="core"
+cfg feature="nightly"
+cfg feature="rustc-dep-of-std"
+cfg feature="rustc-internal-api"
+uses alloc rustc_std_workspace_alloc
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=0.17.1
+crate libc 2021 vendor/libc-0.2.191/src/lib.rs
+cfg feature="align"
+cfg feature="rustc-dep-of-std"
+cfg feature="rustc-std-workspace-core"
+uses rustc_std_workspace_core rustc_std_workspace_core
+cfg linux_time_bits64
+env CARGO_PKG_VERSION=0.2.191
+crate memchr 2021 vendor/memchr-2.8.3/src/lib.rs
+cfg feature="core"
+cfg feature="rustc-dep-of-std"
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=2.8.3
+crate miniz_oxide 2021 vendor/miniz_oxide-0.9.1/src/lib.rs
+cfg feature="alloc"
+cfg feature="core"
+cfg feature="rustc-dep-of-std"
+uses adler2 adler2
+uses alloc rustc_std_workspace_alloc
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=0.9.1
+crate object 2018 vendor/object-0.39.1/src/lib.rs
+cfg feature="alloc"
+cfg feature="archive"
+cfg feature="coff"
+cfg feature="core"
+cfg feature="elf"
+cfg feature="macho"
+cfg feature="pe"
+cfg feature="read_core"
+cfg feature="rustc-dep-of-std"
+cfg feature="unaligned"
+cfg feature="xcoff"
+uses memchr memchr
+uses alloc rustc_std_workspace_alloc
+uses core rustc_std_workspace_core
+cfg core_error
+env CARGO_PKG_VERSION=0.39.1
+crate panic_abort 2024 panic_abort/src/lib.rs
+uses alloc alloc
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=0.0.0
+crate panic_unwind 2024 panic_unwind/src/lib.rs
+uses alloc alloc
+uses libc libc
+uses core rustc_std_workspace_core
+uses unwind unwind
+env CARGO_PKG_VERSION=0.0.0
+crate proc_macro 2024 proc_macro/src/lib.rs
+cfg feature="default"
+cfg feature="rustc-dep-of-std"
+uses core core
+uses rustc_literal_escaper rustc_literal_escaper
+uses std std
+env CARGO_PKG_VERSION=0.0.0
+crate rustc_demangle 2015 vendor/rustc-demangle-0.1.28/src/lib.rs
+cfg feature="core"
+cfg feature="rustc-dep-of-std"
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=0.1.28
+crate rustc_literal_escaper 2021 vendor/rustc-literal-escaper-0.0.8/src/lib.rs
+cfg feature="rustc-dep-of-std"
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=0.0.8
+crate rustc_std_workspace_alloc 2024 rustc-std-workspace-alloc/lib.rs
+uses alloc alloc
+env CARGO_PKG_VERSION=1.99.0
+crate rustc_std_workspace_core 2024 rustc-std-workspace-core/lib.rs
+uses compiler_builtins compiler_builtins
+uses core core
+env CARGO_PKG_VERSION=1.99.0
+crate rustc_std_workspace_std 2024 rustc-std-workspace-std/lib.rs
+uses std std
+env CARGO_PKG_VERSION=1.99.0
+crate std 2024 std/src/lib.rs
+cfg feature="addr2line"
+cfg feature="backtrace"
+cfg feature="miniz_oxide"
+cfg feature="object"
+cfg feature="panic-unwind"
+uses addr2line addr2line
+uses alloc alloc
+uses cfg_if cfg_if
+uses core core
+uses hashbrown hashbrown
+uses libc libc
+uses miniz_oxide miniz_oxide
+uses object object
+uses panic_abort panic_abort
+uses panic_unwind panic_unwind
+uses rustc_demangle rustc_demangle
+uses std_detect std_detect
+uses unwind unwind
+cfg backtrace_in_libstd
+env CARGO_PKG_VERSION=0.0.0
+crate std_detect 2024 std_detect/src/lib.rs
+uses libc libc
+uses alloc rustc_std_workspace_alloc
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=0.1.5
+crate sysroot 2024 sysroot/src/lib.rs
+cfg feature="backtrace"
+cfg feature="default"
+cfg feature="panic-unwind"
+uses proc_macro proc_macro
+uses std std
+uses test test
+env CARGO_PKG_VERSION=0.0.0
+crate test 2024 test/src/lib.rs
+uses core core
+uses getopts getopts
+uses libc libc
+uses std std
+cfg enable_unstable_features
+env CARGO_PKG_VERSION=0.0.0
+crate unwind 2024 unwind/src/lib.rs
+uses libc libc
+uses core rustc_std_workspace_core
+env CARGO_PKG_VERSION=0.0.0
+

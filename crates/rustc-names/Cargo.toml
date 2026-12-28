@@ -1,0 +1,17 @@
+[package]
+name = "rustc-names"
+version.workspace = true
+build = "../rustc_codegen_ftl/build.rs"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+# It has no tests, and an empty test program would not find rustc's libraries.
+[[bin]]
+name = "rustc-names"
+path = "src/main.rs"
+test = false

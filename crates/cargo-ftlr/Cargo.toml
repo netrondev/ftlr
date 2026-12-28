@@ -1,0 +1,31 @@
+[package]
+name = "cargo-ftlr"
+description = "Build, run and test Rust packages with ftlr, a compiler made for short build times"
+default-run = "cargo-ftlr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# What people call, and what cargo calls in place of rustc.
+[[bin]]
+name = "cargo-ftlr"
+path = "src/main.rs"
+
+# The compiler, which that starts. It has to be in the same directory.
+[[bin]]
+name = "ftlr"
+path = "src/ftlr.rs"
+test = false
+
+[dependencies]
+ftl-alloc = { path = "../ftl-alloc" }
+ftl-expand = { path = "../ftl-expand" }
+ftl-ir = { path = "../ftl-ir" }
+ftl-lower = { path = "../ftl-lower" }
+ftl-opt = { path = "../ftl-opt" }
+ftl-resolve = { path = "../ftl-resolve" }
+ftl-syntax = { path = "../ftl-syntax" }
+ftl-types = { path = "../ftl-types" }
+ftl-x64 = { path = "../ftl-x64" }

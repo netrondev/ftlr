@@ -1,0 +1,2 @@
+# Its line endings are what it is for.
+tests/programs/src/bin/windows_lines.rs -text
