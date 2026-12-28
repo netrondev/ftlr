@@ -174,7 +174,7 @@ impl Cx<'_> {
                 }
                 all
             }
-            Kind::Dyn(e, own, others) => {
+            Kind::Dyn(e, own, others, _) => {
                 let mut first = vec![t];
                 first.extend_from_slice(self.t.get(own));
                 let first = self.t.list(&first);

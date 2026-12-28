@@ -174,6 +174,11 @@ fn parts(text: &str) -> Option<Vec<Part<'_>>> {
     Some(out)
 }
 
+/// What the assembler gets.
+fn whole(text: String) -> String {
+    if text.is_empty() { text } else { format!(".intel_syntax noprefix\n.text\n{text}.section .note.GNU-stack,\"\",@progbits\n") }
+}
+
 impl Low<'_> {
     /// A name for a symbol that assembly in another object can use.
     fn name_for_asm(&mut self, s: Sym) -> String {
@@ -193,9 +198,16 @@ impl Low<'_> {
     }
     /// The symbol of a function with `#[naked]`.
     pub fn naked(&mut self, d: u32, l: List) -> Sym {
+        if let Some(rules) = self.c.other_rules(d) {
+            let what = format!("a function with the rules of `{rules}`");
+            self.problem(&what);
+        }
         let name = self.fixed_name(d).unwrap_or_else(|| format!("__ftlr_naked_{d}_{}", self.items.len()));
         let s = self.sym(Item::Foreign(name));
         self.syms.insert(Item::Fn(d, l), s);
+        // One with this name in an earlier build was another one.
+        self.stayed.leave(s);
+        self.stayed.asm.remove(&s);
         self.naked.insert(s, (d, l));
         s
     }
@@ -216,12 +228,19 @@ impl Low<'_> {
         }
         self.asm.get(&s).map_or(vec![], |p| p.syms.clone())
     }
-    /// All assembly that a program needs, with what its crates have outside of functions.
-    pub fn assembly(&mut self, seen: &[bool]) -> String {
-        let mut pieces: Vec<(Sym, &Piece)> = self.asm.iter().map(|(s, p)| (*s, p)).filter(|p| seen.get(p.0.idx()) == Some(&true)).collect();
+    /// The assembly behind these symbols.
+    pub fn assembly(&self, wanted: impl Fn(Sym) -> bool) -> String {
+        let mut pieces: Vec<(Sym, &Piece)> = self.asm.iter().map(|(s, p)| (*s, p)).filter(|p| wanted(p.0)).collect();
         pieces.sort_by_key(|p| p.0.idx());
-        let mut out: String = pieces.into_iter().map(|p| p.1.text.as_str()).collect();
+        whole(pieces.into_iter().map(|p| p.1.text.as_str()).collect())
+    }
+    /// What the crates of the program have outside of functions.
+    pub fn global_assembly(&mut self) -> String {
+        let mut out = String::new();
         for (krate, a, open) in self.c.r.s.global_asm.clone() {
+            if self.is_gone(krate as u32) {
+                continue;
+            }
             let t = &self.c.r.ast(a).tokens;
             let range = open as usize + 1..t.data[open as usize] as usize;
             match self.c.r.s.asm(krate, t, range) {
@@ -240,7 +259,7 @@ impl Low<'_> {
                 _ => self.problem("`global_asm!` with operands"),
             }
         }
-        if out.is_empty() { out } else { format!(".intel_syntax noprefix\n.text\n{out}.section .note.GNU-stack,\"\",@progbits\n") }
+        whole(out)
     }
 }
 

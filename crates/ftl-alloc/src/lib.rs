@@ -54,6 +54,16 @@ pub fn limit(bytes: Option<usize>) {
 }
 /// Whether the system can give another `STEP` and has something left for others then.
 fn has_more() -> bool {
+    let [Some(all), Some(free), swap] = system() else { return true };
+    // With all of the swap in use, the system would hardly react any more.
+    free + swap.unwrap_or(0) / 2 > STEP + all / 20
+}
+/// The memory that the system can give without using its swap space.
+pub fn available() -> Option<usize> {
+    system()[1]
+}
+/// All memory of the system, what is available of it, and what is free of the swap space.
+fn system() -> [Option<usize>; 3] {
     let mut text = [0u8; 4096];
     // SAFETY: reads a file into the buffer, whose length is given.
     let n = unsafe {
@@ -67,9 +77,7 @@ fn has_more() -> bool {
         let line = text[..n].split(|&b| b == b'\n').find_map(|l| l.strip_prefix(name))?;
         Some(line.iter().filter(|b| b.is_ascii_digit()).fold(0usize, |a, b| a * 10 + (b - b'0') as usize) << 10)
     };
-    let (Some(all), Some(free)) = (of(b"MemTotal:"), of(b"MemAvailable:")) else { return true };
-    // With all of the swap in use, the system would hardly react any more.
-    free + of(b"SwapFree:").unwrap_or(0) / 2 > STEP + all / 20
+    [of(b"MemTotal:"), of(b"MemAvailable:"), of(b"SwapFree:")]
 }
 /// The memory of the process that the system holds.
 pub fn resident() -> usize {
@@ -305,6 +313,44 @@ fn class(l: Layout) -> (usize, usize) {
     if n > CHUNK / 4 && n < LARGE { of(s.next_power_of_two()) } else { (k, n) }
 }
 
+/// The size of the blocks in a list, see `class`.
+fn size_of_class(k: usize) -> usize {
+    if k < 4 { (k + 1) * 16 } else { (1 << (k / 4 + 5)) + (k % 4 + 1) * (1 << (k / 4 + 3)) }
+}
+
+/// Empties all blocks that are free, before an image is made of the memory. They are not used again.
+fn empty_free_blocks() {
+    /// From this size on, pages are given back, which read as zeros then.
+    const PAGES: usize = 1 << 14;
+    let clear = |k: usize, first: *mut u8| {
+        let (n, mut p) = (size_of_class(k), first);
+        while !p.is_null() {
+            // SAFETY: a free block starts with the next one, has the size of its class, and nobody uses it.
+            unsafe {
+                let next = *(p as *mut *mut u8);
+                let (from, to) = ((p as usize).next_multiple_of(4096), (p as usize + n) & !4095);
+                if n >= PAGES && madvise(from as *mut u8, to - from, 4) == 0 {
+                    p.write_bytes(0, from - p as usize);
+                    (to as *mut u8).write_bytes(0, p as usize + n - to);
+                } else {
+                    p.write_bytes(0, n);
+                }
+                p = next;
+            }
+        }
+    };
+    // SAFETY: only this thread uses it, and nothing here allocates.
+    let mut free = LOCAL.with(|x| std::mem::replace(unsafe { &mut (*x.get()).free }, [null_mut(); LISTS]));
+    free.iter_mut().enumerate().for_each(|(k, p)| clear(k, std::mem::replace(p, null_mut())));
+    POOL.with(|p| {
+        for (k, (lists, n)) in p.lists.iter_mut().enumerate() {
+            lists[..std::mem::take(n)].iter().for_each(|&p| clear(k, p));
+        }
+        let whole = std::mem::take(&mut p.whole.1);
+        p.whole.0[..whole].iter_mut().for_each(|l| l.free.iter_mut().enumerate().for_each(|(k, p)| clear(k, std::mem::replace(p, null_mut()))));
+    });
+}
+
 // SAFETY: blocks are disjoint parts of a private mapping, with the size and alignment of their
 // class, and are given out again only after they were freed. A thread uses only its own lists.
 unsafe impl GlobalAlloc for Alloc {
@@ -417,4 +463,17 @@ pub fn of_vec<T>(v: &Vec<T>) -> usize {
 /// The same for a map, without what its values refer to.
 pub fn of_map<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
     m.capacity() * 8 / 7 * (size_of::<(K, V)>() + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_of_classes() {
+        for s in (1..100_000).chain([1 << 20, (1 << 21) + 1, 5 << 21]) {
+            let (k, n) = class(Layout::from_size_align(s, 1).unwrap());
+            assert!(n >= s && size_of_class(k) == n, "{s}: list {k} has {} and not {n}", size_of_class(k));
+        }
+    }
 }

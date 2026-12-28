@@ -52,6 +52,10 @@ pub struct Crate {
     pub macros: HashMap<u32, u32>,
     /// The last one of a name in each module.
     defined: HashMap<(u32, u32), u32>,
+    /// The macros that each module has, also those that were not read yet.
+    defines: std::collections::HashSet<(u32, u32)>,
+    /// The modules in files of their own, also those that were not read yet.
+    files: std::collections::HashSet<(u32, u32)>,
     /// Those of them that other crates can name: not a `macro_rules!` without `#[macro_export]`.
     pub open: HashMap<u32, u32>,
     /// What `use a as b` renames, from `b` to `a`.
@@ -122,6 +126,9 @@ struct Place {
 }
 
 pub struct Session {
+    /// Whether the library is one for programs with overflow checks: some of its functions do as the
+    /// program that uses them does.
+    pub checked: bool,
     pub names: Names,
     /// The text of all files.
     pub text: String,
@@ -207,6 +214,7 @@ impl Default for Session {
         let mut names = Names::default();
         let words = Words::new(&mut names);
         Session {
+            checked: false,
             names,
             words,
             text: String::new(),
@@ -277,6 +285,8 @@ impl Session {
             cfg,
             macros: HashMap::new(),
             defined: HashMap::new(),
+            defines: Default::default(),
+            files: Default::default(),
             open: HashMap::new(),
             renamed: HashMap::new(),
             used: Default::default(),
@@ -355,25 +365,25 @@ impl Session {
         true
     }
 
-    /// Makes room for as much again as there is, before an image is made.
-    pub fn reserve(&mut self) {
+    /// Makes room for more before an image is made: one `part`th of what there is.
+    pub fn reserve(&mut self, part: usize) {
         // Processes do not go into an image.
         self.servers.clear();
-        self.imports.reserve(self.imports.len());
-        self.names.reserve();
-        self.text.reserve(self.text.len());
-        self.files.reserve(self.files.len());
-        self.asts.reserve(self.asts.len());
-        self.made_by.reserve(self.made_by.len());
-        self.mixed.reserve(self.mixed.len());
-        self.read_as.reserve(self.read_as.len());
-        self.dead.reserve(self.dead.len());
-        self.inside.reserve(self.inside.len());
-        self.outside.reserve(self.outside.len());
-        self.macros.reserve(self.macros.len());
+        self.imports.reserve(self.imports.len() / part);
+        self.names.reserve(part);
+        self.text.reserve(self.text.len() / part);
+        self.files.reserve(self.files.len() / part);
+        self.asts.reserve(self.asts.len() / part);
+        self.made_by.reserve(self.made_by.len() / part);
+        self.mixed.reserve(self.mixed.len() / part);
+        self.read_as.reserve(self.read_as.len() / part);
+        self.dead.reserve(self.dead.len() / part);
+        self.inside.reserve(self.inside.len() / part);
+        self.outside.reserve(self.outside.len() / part);
+        self.macros.reserve(self.macros.len() / part);
     }
 
-    /// File, line and message.
+    /// File, line, column and message.
     fn error(&mut self, a: u32, tok: u32, what: &str) {
         let (place, from) = self.place(a, tok);
         self.errors.push(format!("{place}: {what}{from}"));
@@ -411,8 +421,9 @@ impl Session {
         }
         let k = self.files.partition_point(|f| f.0 <= at).max(1) - 1;
         let Some((base, path)) = self.files.get(k) else { return "?".into() };
-        let line = self.text.as_bytes()[*base as usize..at as usize].iter().filter(|&&b| b == b'\n').count();
-        format!("{}:{}", self.shown(path), line + 1)
+        let before = &self.text[*base as usize..at as usize];
+        let column = before.rsplit('\n').next().unwrap_or("").chars().count();
+        format!("{}:{}:{}", self.shown(path), before.bytes().filter(|&b| b == b'\n').count() + 1, column + 1)
     }
 
     /// The line and column of a node, or of the outermost macro call that wrote it.
@@ -464,7 +475,7 @@ impl Session {
             let mut k = n.tok as usize;
             while k > 0 {
                 k = match t.kind[k - 1] {
-                    IDENT if [kw::fn_, kw::unsafe_, kw::extern_, kw::const_, kw::async_, kw::pub_].contains(&t.data[k - 1]) => k - 1,
+                    IDENT if [kw::fn_, kw::unsafe_, kw::extern_, kw::const_, kw::async_, kw::pub_, kw::safe_].contains(&t.data[k - 1]) => k - 1,
                     // `extern "C"`
                     TEXT if k > 1 && t.kind[k - 2] == IDENT && t.data[k - 2] == kw::extern_ => k - 2,
                     _ => break,
@@ -1104,6 +1115,16 @@ impl Session {
                 && paths.iter().any(|p| p.len() > 2 && self.names.get(p[0]) == "crate" && self.exactly(krate, p, Sort::Bang).is_none())
             {
                 return None;
+            }
+            // `use super::module::name;`, also where another module has a macro of that name.
+            let near = |p: &[u32]| p.len() > 1 && matches!(self.names.get(p[0]), "self" | "super");
+            if let Some(paths) = c.placed.get(&(module, name)).filter(|paths| paths.iter().any(|p| near(&p.0))) {
+                let find = |p: &[u32]| self.macro_path((krate, module), p, Sort::Bang, &mut Default::default());
+                match paths.iter().filter(|p| near(&p.0)).find_map(|p| find(&p.0)) {
+                    None if !self.late => return None,
+                    None => {}
+                    found => return found,
+                }
             }
             // `use tokio::pin;` in one module of a file, and `use std::pin::pin;` in another.
             if self.imported(tree, name).is_some_and(|p| p.len() > 1)

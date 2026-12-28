@@ -89,11 +89,34 @@ fn files_and_conditions() {
     assert_eq!(functions(&s), ["from_a", "inner", "kept", "q"]);
 }
 
+/// Each of two modules has a macro `each`, in files that are read after those that use it. `a` is also in sight of
+/// `b`, by a `use` of everything.
+#[test]
+fn macros_of_files_to_come() {
+    let both = "mod user; mod parts; use crate::all::*;";
+    let user = "use super::parts::inner::each; each!(two);";
+    let parts = |k: &str| format!("pub(crate) mod inner {{ macro_rules! each {{ ($n:ident) => {{ fn {k}() {{}} }} }} pub(crate) use each; }}");
+    let s = load(
+        "to_come",
+        &[
+            ("lib.rs", "mod a; mod b; mod all { pub use crate::{a::*, b::*}; }"),
+            ("a/mod.rs", both),
+            ("a/user.rs", user),
+            ("a/parts.rs", &parts("of_a")),
+            ("b/mod.rs", both),
+            ("b/user.rs", user),
+            ("b/parts.rs", &parts("of_b")),
+        ],
+    );
+    assert_eq!(s.errors, Vec::<String>::new());
+    assert_eq!(functions(&s), ["of_a", "of_b"]);
+}
+
 #[test]
 fn errors_name_the_place() {
     let s = load("errors", &[("lib.rs", "macro_rules! m { (a) => {} }\nm!(b);\nunknown!();\nmacro_rules! l { () => { l!(); } }\nl!();")]);
     let text = s.errors.join("\n");
-    for want in ["lib.rs:2: in m!: no rule matches", "lib.rs:3: unknown macro", "nested too deeply"] {
+    for want in ["lib.rs:2:1: in m!: no rule matches", "lib.rs:3:1: unknown macro", "nested too deeply"] {
         assert!(text.contains(want), "{text}");
     }
 }

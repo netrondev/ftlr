@@ -152,11 +152,11 @@ impl Names {
             }
         }
     }
-    /// Makes room for as many names again as there are.
-    pub fn reserve(&mut self) {
-        self.ends.reserve(self.ends.len());
-        self.hashes.reserve(self.hashes.len());
-        self.text.reserve(self.text.len());
+    /// Makes room for more: one `part`th of what there is.
+    pub fn reserve(&mut self, part: usize) {
+        self.ends.reserve(self.ends.len() / part);
+        self.hashes.reserve(self.hashes.len() / part);
+        self.text.reserve(self.text.len() / part);
     }
     /// The number of a name that some text has.
     pub fn find(&self, s: &[u8]) -> Option<u32> {

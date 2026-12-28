@@ -20,6 +20,10 @@ enum Bind {
 impl F<'_, '_> {
     pub fn is_variant(&mut self, p: &Place, v: u32) -> V {
         let l = self.layout(p.ty);
+        // `Ok` of a `Result<Infallible, E>`, which the layout does not know about.
+        if !self.can_exist(p.ty, v) {
+            return self.int(I::I8, 0);
+        }
         match &l.tag {
             Tag::None => self.int(I::I8, 1),
             Tag::At(at, size, values) if *size <= 8 => {

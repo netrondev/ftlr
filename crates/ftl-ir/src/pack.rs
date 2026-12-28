@@ -456,6 +456,20 @@ impl Packed {
     }
 }
 
+impl Data {
+    /// The same for two pieces of data that are the same after `to`.
+    pub fn key(&self, to: impl Fn(Sym) -> Sym) -> u128 {
+        let mut mix = Mix(self.align as u64 | (self.relocs.len() as u64) << 32, self.bytes.len() as u64);
+        mix.bytes(&self.bytes);
+        for r in &self.relocs {
+            mix.word(r.at);
+            mix.word(to(r.sym).0 as u64);
+            mix.word(r.addend as u64);
+        }
+        (mix.0 as u128) << 64 | mix.1 as u128
+    }
+}
+
 impl Packed {
     /// The bytes of what it refers to.
     pub fn weight(&self) -> usize {

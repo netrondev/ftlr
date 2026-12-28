@@ -103,10 +103,15 @@ pub fn image() -> PathBuf {
     dir().join(format!("image-{:016x}", h.finish()))
 }
 
+/// The compiler puts `-checked` after the name for programs with overflow checks.
+fn has_image() -> bool {
+    image().exists() || PathBuf::from(format!("{}-checked", image().display())).exists()
+}
+
 /// Removes the images of other builds of the compiler, except for the last one that was made.
 fn tidy() {
     let own = image();
-    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().split('.').next().unwrap_or("").to_string()).unwrap_or_default();
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().split('.').next().unwrap_or("").replace("-checked", "")).unwrap_or_default();
     let files: Vec<PathBuf> = std::fs::read_dir(dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| name(p).starts_with("image")).collect();
     let time = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let last = files.iter().filter(|p| p.extension().is_none() && **p != own).max_by_key(|p| time(p)).map(|p| name(p));
@@ -124,7 +129,7 @@ pub fn setup_once() {
     if !is_ready() {
         setup(None);
     }
-    if !image().exists() {
+    if !has_image() {
         tidy();
     }
 }
@@ -182,9 +187,11 @@ pub fn setup(library: Option<PathBuf>) {
     // The first program makes the image.
     save(home.join("first.rs"), "fn main() {}\n".into());
     let mut c = Command::new(ftlr());
-    let r = c.arg(&records).arg(home.join("first.rs")).arg(home.join("first.o")).env("FTL_IMAGE", image()).env("FTL_STRICT", "1").output();
+    // Most builds are with overflow checks. Those without have an image of their own, made when it is needed.
+    c.arg(&records).arg(home.join("first.rs")).arg(home.join("first.o"));
+    let r = c.env("FTL_IMAGE", image()).env("FTL_CHECKED", "1").env("FTL_STRICT", "1").output();
     match r {
-        Ok(r) if r.status.success() && image().exists() => save(records.join("done"), mark()),
+        Ok(r) if r.status.success() && has_image() => save(records.join("done"), mark()),
         Ok(r) => fail(&format!("the library cannot be compiled\n{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr))),
         Err(e) => fail(&format!("ftlr does not start: {e}")),
     }

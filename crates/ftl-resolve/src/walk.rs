@@ -652,7 +652,7 @@ impl Resolver<'_> {
     fn found(&mut self, a: u32, x: u32, tok: u32, r: Res) {
         self.paths += 1;
         if r == Res::NONE {
-            self.error(a, tok, "unresolved");
+            self.error(a, tok, "cannot find");
         }
         self.set(a, x, r);
     }

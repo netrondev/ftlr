@@ -7,6 +7,7 @@ use ftl_syntax::lex::{END_GROUP, GROUP, IDENT, LIFETIME, NUMBER, kw};
 use ftl_syntax::parse::qual;
 use ftl_syntax::{As, Kind as K};
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use crate::format;
@@ -31,7 +32,7 @@ pub struct Body {
     pub mine: Vec<u32>,
     /// Methods and associated functions that were looked up: tree, node, and what was found.
     pub found: Vec<(u32, u32, u32)>,
-    pub errors: Vec<(u32, u32, &'static str)>,
+    pub errors: Vec<(u32, u32, Cow<'static, str>)>,
     /// Casts, which are looked at when everything else is known: the type before and after.
     casts: Vec<(Ty, Ty)>,
     pub tree: Tree,
@@ -84,9 +85,35 @@ impl Cx<'_> {
     fn text(&self, a: u32, tok: u32) -> &str {
         text_of(&self.r.s.text, self.r.ast(a).tokens.start[tok as usize])
     }
-    fn fail(&mut self, b: &mut Body, a: u32, x: u32, what: &'static str) -> Ty {
-        b.errors.push((a, x, what));
+    fn fail(&mut self, b: &mut Body, a: u32, x: u32, what: impl Into<Cow<'static, str>>) -> Ty {
+        b.errors.push((a, x, what.into()));
         ERROR
+    }
+    /// Two types that should be the same.
+    fn differ(&mut self, b: &mut Body, a: u32, x: u32, found: Ty, wanted: Ty) {
+        let (t, u) = (self.resolve(found), self.resolve(wanted));
+        let what = format!("mismatched types: expected `{}`, found `{}`", self.show(u), self.show(t));
+        self.fail(b, a, x, what);
+    }
+    fn field_text(&self, name: u32) -> String {
+        // Those of tuples count down.
+        if name > u32::MAX >> 1 { (u32::MAX - name).to_string() } else { self.r.s.names.get(name).to_string() }
+    }
+    fn lacks_field(&mut self, b: &mut Body, a: u32, x: u32, name: u32, of: Ty) -> Ty {
+        let t = self.resolve(of);
+        let what = format!("no field `{}` in `{}`", self.field_text(name), self.show(t));
+        self.fail(b, a, x, what)
+    }
+    /// Tells about the fields that a literal or a pattern leaves out.
+    fn all_fields(&mut self, b: &mut Body, at: (u32, u32), d: u32, fields: &[crate::items::Field], given: &[(u32, Id)]) {
+        if given.len() >= fields.len() || self.r.defs[d as usize].kind == K::Union {
+            return;
+        }
+        let left = (0..fields.len()).filter(|&k| !given.iter().any(|g| g.0 as usize == k));
+        let left: Vec<String> = left.map(|k| format!("`{}`", self.field_text(fields[k].name))).collect();
+        if !left.is_empty() {
+            self.fail(b, at.0, at.1, format!("missing fields of `{}`: {}", self.name(d), left.join(", ")));
+        }
     }
     fn here(&self, b: &Body) -> In {
         In { owner: b.owner, body: true, written: false }
@@ -212,10 +239,8 @@ impl Cx<'_> {
         self.body(d, &mut b);
         let open: Vec<Need> = self.i.failed.drain(..).chain(self.i.pending.drain(..)).collect();
         for w in open {
-            if std::env::var_os("FTL_BOUNDS").is_some() {
-                println!("in {}: {}", self.r.s.names.get(self.r.defs[d as usize].name), self.show_need(w));
-            }
-            b.tree.problems.push((self.r.defs[d as usize].ast, self.r.defs[d as usize].node, "a bound that does not hold"));
+            let what = self.show_need(w).into();
+            b.tree.problems.push((self.r.defs[d as usize].ast, self.r.defs[d as usize].node, what));
         }
         (self.i, self.revealing) = old;
         b.tree.shrink();
@@ -549,11 +574,7 @@ impl Cx<'_> {
     fn coerced(&mut self, b: &mut Body, a: u32, x: u32, want: Ty) -> Ty {
         let t = self.expr(b, a, x, Some(want));
         if !self.coerce_at(b, b.out, t, want) {
-            if std::env::var_os("FTL_TYPES").is_some() {
-                let (t, u, of) = (self.resolve(t), self.resolve(want), self.name(b.owner).to_string());
-                eprintln!("mismatched types in {of}: {} is not {}", self.show(t), self.show(u));
-            }
-            self.fail(b, a, x, "mismatched types");
+            self.differ(b, a, x, t, want);
         }
         want
     }
@@ -602,7 +623,7 @@ impl Cx<'_> {
                 }
                 unsized_ || self.unify(x, y)
             }
-            (Kind::FnDef(..) | Kind::Closure(..), Kind::FnPtr(l, _)) => {
+            (Kind::FnDef(..) | Kind::Closure(..), Kind::FnPtr(l, ..)) => {
                 self.i.steps.push((Step::Coerce, to));
                 let Some((params, ret)) = self.callable(f) else { return false };
                 let n = l.1 - 1;
@@ -632,7 +653,7 @@ impl Cx<'_> {
             (Kind::Array(x, _), Kind::Slice(y)) => self.unify(x, y),
             // The literal in `&3` is a number of some type.
             (Kind::Var(v), t) if !matches!(t, Kind::Dyn(..)) || self.var_kind(v) == VarKind::Any && !self.is_sized_var(v) => false,
-            (Kind::Dyn(d, l, x), Kind::Dyn(e, m, y)) if d == e => {
+            (Kind::Dyn(d, l, x, _), Kind::Dyn(e, m, y, _)) if d == e => {
                 // Only `Send` and the like can go.
                 let (a, b) = (self.autos_of(x), self.autos_of(y));
                 if a == b || !b.iter().all(|t| a.contains(t)) || !self.unify_lists(l, m) {
@@ -645,7 +666,7 @@ impl Cx<'_> {
                     p.is_none_or(|p| self.unify(p[1], q[1]))
                 })
             }
-            (_, Kind::Dyn(d, own, equal)) => {
+            (_, Kind::Dyn(d, own, equal, _)) => {
                 let mut xs = vec![from];
                 xs.extend_from_slice(self.t.get(own));
                 let args = self.t.list(&xs);
@@ -730,7 +751,8 @@ impl Cx<'_> {
                     xs.push(ret);
                     let l = self.t.list(&xs);
                     let c = matches!(k, Kind::FnDef(d, _) if self.follows_c(d));
-                    let p = self.t.make(Kind::FnPtr(l, c));
+                    let binds = if let Kind::FnDef(d, _) = k { self.binds_of_fn(d) } else { Binds::default() };
+                    let p = self.t.make(Kind::FnPtr(l, c, binds));
                     *so_far = Some(p);
                     for &i in &ids[..before] {
                         self.coerce_at(b, i, old, p);
@@ -1110,6 +1132,7 @@ impl Cx<'_> {
                     self.pat(b, P::Adt(d, all), want);
                     return;
                 }
+                let rest = list.iter().any(|&y| ast.nodes[y as usize].kind != K::FieldPat);
                 for y in list {
                     let m = ast.nodes[y as usize];
                     if m.kind != K::FieldPat {
@@ -1119,10 +1142,13 @@ impl Cx<'_> {
                     let at = fields.iter().position(|f| f.name == name);
                     let t = match at {
                         Some(k) => self.instantiate(fields[k].ty, args),
-                        None => self.fail(b, a, y, "no such field"),
+                        None => self.lacks_field(b, a, y, name, want),
                     };
                     self.pattern(b, a, m.a, t, by);
                     all.push((at.unwrap_or(0) as u32, b.pout));
+                }
+                if !rest {
+                    self.all_fields(b, (a, x), d, &fields, &all);
                 }
                 self.pat(b, P::Adt(d, all), want);
             }
@@ -1421,6 +1447,12 @@ impl Cx<'_> {
         let mut steps = vec![self.known(t)];
         while !path && steps.len() < 12 {
             let last = steps[steps.len() - 1];
+            // The only impl of `Deref` for a `Foo<_>` tells what `_` is, but only if it is needed.
+            if self.tells_more(last)
+                && let Some(f) = self.among(b, steps.clone(), name, false)
+            {
+                return Some(f);
+            }
             let Some(t) = self.deref_step(last) else { break };
             let t = self.known(t);
             if steps.contains(&t) {
@@ -1432,6 +1464,17 @@ impl Cx<'_> {
             let t = self.t.make(Kind::Slice(t));
             steps.push(t);
         }
+        self.among(b, steps, name, path)
+    }
+    /// Whether `*x` for an `x: t` makes something known about `t`.
+    fn tells_more(&mut self, t: Ty) -> bool {
+        if !matches!(self.kind(t), Kind::Adt(..)) {
+            return false;
+        }
+        let t = self.resolve(t);
+        self.t.has(t, INFER) && self.probe(|s| s.deref_step(t).is_some() && s.resolve(t) != t)
+    }
+    fn among(&mut self, b: &mut Body, steps: Vec<Ty>, name: u32, path: bool) -> Option<Found> {
         let mut own = vec![];
         for &s in &steps {
             self.inherent(s, name, &mut own);
@@ -1524,7 +1567,7 @@ impl Cx<'_> {
         }
         let mut bounds = vec![];
         match k {
-            Kind::Dyn(d, own, _) => {
+            Kind::Dyn(d, own, ..) => {
                 let mut first = vec![t];
                 first.extend_from_slice(self.t.get(own));
                 let first = self.t.list(&first);
@@ -1709,15 +1752,14 @@ impl Cx<'_> {
                 // An argument is never a `dyn Trait` itself, though `Box::new` may be asked for a box of one.
                 let open = self.is_open(hint);
                 // In `f<I: Iterator<Item = K>, K>(i: I, key: &K)` the first argument tells what the second becomes.
-                if k > 0 && matches!(self.kind(p), Kind::Ref(_, t) if self.is_var(t)) {
+                // In `Or::or(a, &mut b)` it may tell that the only impl has a `&B` there.
+                let is_place = matches!(self.kind(t), Kind::Ref(..) | Kind::Ptr(..) | Kind::Adt(..) | Kind::FnDef(..));
+                if k > 0 && (is_place && self.is_var(p) || matches!(self.kind(p), Kind::Ref(_, t) if self.is_var(t))) {
                     self.progress();
                 }
                 let to = if hint != p && !open && self.commit(|s| s.coerce(t, hint) && s.unify(hint, p)) { hint } else { p };
                 if !self.coerce_at(b, ids[k], t, to) {
-                    if std::env::var_os("FTL_TYPES").is_some() {
-                        eprintln!("{} for {}", self.show(t), self.show(to));
-                    }
-                    self.fail(b, a, x, "an argument of another type");
+                    self.differ(b, a, x, t, to);
                 }
             }
         }
@@ -1825,16 +1867,14 @@ impl Cx<'_> {
             for &x in args {
                 self.expr(b, a, x, None);
             }
-            if t != ERROR && std::env::var_os("FTL_TYPES").is_some() {
-                let t = self.resolve(t);
-                eprintln!("no {} for {}", self.r.s.names.get(name), self.show(t));
-            }
             return if t == ERROR {
                 ERROR
             } else if self.is_var(t) {
                 self.fail(b, a, seg, "the type of the receiver is not known")
             } else {
-                self.fail(b, a, seg, "no such method")
+                let t = self.resolve(t);
+                let what = format!("no method `{}` for `{}`", self.r.s.names.get(name), self.show(t));
+                self.fail(b, a, seg, what)
             };
         };
         b.found.push((a, seg, f.item));
@@ -2142,7 +2182,7 @@ impl Cx<'_> {
                 let u = self.known(u);
                 if self.is_simple(t) && self.is_simple(u) {
                     if !self.unify(t, u) && !self.coerce(u, t) && !self.coerce(t, u) {
-                        self.fail(b, a, x, "comparing different types");
+                        self.differ(b, a, x, u, t);
                     }
                     self.put(b, E::Bin(n.kind, left, right));
                     return BOOL;
@@ -2955,10 +2995,10 @@ impl Cx<'_> {
         if let Some(t) = private {
             return t;
         }
-        if std::env::var_os("FTL_TYPES").is_some() {
-            eprintln!("no such field in {}, {:?}, seen as {}", self.show(whole), ast.nodes[n.a as usize], self.show(t));
+        if self.shallow(whole) == ERROR {
+            return ERROR;
         }
-        self.fail(b, a, x, "no such field")
+        self.lacks_field(b, a, x, name, whole)
     }
     fn index_expr(&mut self, b: &mut Body, a: u32, x: u32) -> Ty {
         let n = self.r.ast(a).nodes[x as usize];
@@ -3052,11 +3092,12 @@ impl Cx<'_> {
                 if s.var_count() == vars { new } else { args }
             });
         }
-        let (mut all, mut base) = (vec![], None);
+        let (mut all, mut base, mut open) = (vec![], None, false);
         for &y in ast.list(n.b) {
             let Some(y) = self.r.strip(a, y) else { continue };
             let m = ast.nodes[y as usize];
             if m.kind == K::Base {
+                open = true;
                 if m.a != 0 {
                     let u = self.expr(b, a, m.a, Some(t));
                     base = Some(b.out);
@@ -3068,7 +3109,7 @@ impl Cx<'_> {
             let at = fields.iter().position(|f| f.name == name);
             let want = match at {
                 Some(k) => self.instantiate(fields[k].ty, args),
-                None => self.fail(b, a, y, "no such field"),
+                None => self.lacks_field(b, a, y, name, t),
             };
             let hint = match at {
                 Some(k) if hints != args => self.instantiate(fields[k].ty, hints),
@@ -3085,10 +3126,13 @@ impl Cx<'_> {
                 let to = if !open && self.commit(|s| s.coerce(u, hint) && s.unify(hint, want)) { hint } else { want };
                 let id = b.out;
                 if !self.coerce_at(b, id, u, to) {
-                    self.fail(b, a, if m.a == 0 { y } else { m.a }, "a field of another type");
+                    self.differ(b, a, if m.a == 0 { y } else { m.a }, u, to);
                 }
             }
             all.push((at.unwrap_or(0) as u32, b.out));
+        }
+        if !open {
+            self.all_fields(b, (a, x), d, &fields, &all);
         }
         self.put(b, E::Adt(d, all.into(), base));
         t
@@ -3158,11 +3202,11 @@ impl Cx<'_> {
                     }
                 }
             }
-            Kind::FnPtr(l, _) => {
+            Kind::FnPtr(l, ..) => {
                 let xs = self.t.get(l).to_vec();
                 hint = (Some(self.t.tuple(&xs[..xs.len() - 1])), Some(xs[xs.len() - 1]));
             }
-            Kind::Dyn(d, own, equal) if calls.contains(&d) => {
+            Kind::Dyn(d, own, equal, _) if calls.contains(&d) => {
                 hint.0 = Some(self.t.at(own, 0));
                 // After `Send` and the like.
                 let output = self.t.make(Kind::Name(self.lang.fn_once_output));
@@ -3320,7 +3364,7 @@ impl Cx<'_> {
                     {
                         self.put_ty(b, E::Deref(id), BOOL);
                     } else if !self.coerce_at(b, id, t, BOOL) {
-                        self.fail(b, c, y, "mismatched types");
+                        self.differ(b, c, y, t, BOOL);
                     }
                 } else {
                     self.expr(b, c, y, None);
@@ -3396,9 +3440,8 @@ impl Cx<'_> {
                 if noreturn || name == "naked_asm" { NEVER } else { UNIT }
             }
             "include_str" | "include_bytes" if let Some(Err(path)) = self.r.s.included(self.r.defs[b.owner as usize].krate as usize, a, x) => {
-                // There are few of these, and the program is not made.
                 let what = format!("the included file `{}` cannot be read", path.display());
-                self.fail(b, a, x, what.leak())
+                self.fail(b, a, x, what)
             }
             "concat" | "stringify" | "file" | "module_path" | "env" | "include_str" => {
                 let e = match self.text_value(b, a, x) {
@@ -3631,6 +3674,24 @@ impl Cx<'_> {
         }
         self.put_ty(b, E::Panic(message), NEVER)
     }
+    /// What a literal shows as with `{}`, also behind `&`.
+    fn literal_text(&mut self, b: &Body, a: u32, x: u32) -> Option<String> {
+        let n = self.r.ast(a).nodes[x as usize];
+        match n.kind {
+            K::Paren | K::Ref => self.literal_text(b, a, n.a),
+            K::Literal if self.r.ast(a).tokens.kind[n.tok as usize] == NUMBER => {
+                let s = self.text(a, n.tok).replace('_', "");
+                let digits = s.trim_end_matches("size").trim_end_matches(|c: char| c.is_ascii_digit());
+                let digits = if digits.ends_with(['u', 'i']) { &digits[..digits.len() - 1] } else { &s };
+                let v = wide_number(digits)?;
+                // No `1.5`, `1e3` or `1f32`.
+                let radix = matches!(s.get(..2), Some("0x" | "0o" | "0b"));
+                (radix || digits.bytes().all(|c| c.is_ascii_digit())).then(|| v.to_string())
+            }
+            K::Literal | K::MacroCall => self.text_value(b, a, x),
+            _ => None,
+        }
+    }
     /// `format_args!`, whose first argument is the format string, with a text before it.
     fn format(&mut self, b: &mut Body, a: u32, x: u32, ids: &[(u32, Id, (u32, u32))], before: &str, line: bool) -> Ty {
         let t = self.t.make(Kind::Adt(self.lang.format_arguments, EMPTY));
@@ -3670,6 +3731,11 @@ impl Cx<'_> {
                 names.push((name, args.len()));
                 args.push(b.out);
             }
+        }
+        let literals: Vec<Option<String>> = ids[1..].iter().map(|i| self.literal_text(b, i.2.0, i.2.1)).collect();
+        if literals.iter().any(|l| l.is_some()) {
+            let at = |arg: Result<usize, &str>| arg.or_else(|n| names.iter().find(|x| x.0 == n).map(|x| x.1).ok_or(())).ok();
+            text = format::inline(&text, |arg| literals.get(at(arg)?)?.clone()).unwrap_or(text);
         }
         let f = format::parse(&text, |n| names.iter().find(|x| x.0 == n).map(|x| x.1));
         for &(k, show) in f.iter().flat_map(|f| &f.uses) {

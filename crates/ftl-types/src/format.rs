@@ -30,6 +30,48 @@ pub struct Format {
 }
 
 /// Reads a format string. `place` gives the number of a named argument.
+/// Puts arguments that are literals into the text, as rustc does: `panic!("{}", 1)` then has a text that is
+/// known. `literal` gets the number or name of an argument.
+pub fn inline(s: &str, literal: impl Fn(Result<usize, &str>) -> Option<String>) -> Option<String> {
+    let (mut out, mut next, mut any) = (String::new(), 0, false);
+    let mut rest = s;
+    while let Some(k) = rest.find(['{', '}']) {
+        out += &rest[..k];
+        rest = &rest[k..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            out += &rest[..2];
+            rest = &rest[2..];
+            continue;
+        }
+        let end = rest.find('}').filter(|_| rest.starts_with('{'))?;
+        let (name, how) = rest[1..end].split_once(':').unwrap_or((&rest[1..end], ""));
+        rest = &rest[end + 1..];
+        // Takes two arguments.
+        if how.contains(".*") {
+            return None;
+        }
+        let name = name.trim();
+        let arg = if name.is_empty() {
+            next += 1;
+            Ok(next - 1)
+        } else {
+            name.parse().map_err(|_| name)
+        };
+        if how.trim().is_empty()
+            && let Some(text) = literal(arg)
+        {
+            out += &text.replace('{', "{{").replace('}', "}}");
+            any = true;
+            continue;
+        }
+        out += &match arg {
+            Ok(k) => format!("{{{k}:{how}}}"),
+            Err(n) => format!("{{{n}:{how}}}"),
+        };
+    }
+    any.then(|| out + rest)
+}
+
 pub fn parse(s: &str, mut place: impl FnMut(&str) -> Option<usize>) -> Option<Format> {
     let mut out: Vec<u8> = vec![];
     let mut uses: Vec<(usize, Show)> = vec![];

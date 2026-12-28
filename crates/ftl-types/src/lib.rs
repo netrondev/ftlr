@@ -4,6 +4,7 @@
 //! errors; what does not fit here is a bug, since rustc accepted these crates.
 
 mod auto;
+mod binds;
 pub mod check;
 pub mod format;
 pub mod infer;

@@ -2,8 +2,10 @@
 //!
 //! The same program is what cargo then calls in place of rustc (see `unit`).
 
+mod blake3;
 mod home;
 mod kept;
+mod tell;
 mod unit;
 
 use std::ffi::OsString;
@@ -33,7 +35,7 @@ Environment:
 
 /// Ends with an error message.
 pub fn fail(what: &str) -> ! {
-    eprintln!("error: {what}");
+    tell::error(what);
     exit(1)
 }
 
@@ -58,7 +60,6 @@ fn main() -> ExitCode {
             let library = args.iter().position(|a| a == "--library").and_then(|k| args.get(k + 1)).map(PathBuf::from);
             home::setup(library);
         }
-        "__keep" => kept::keep(&args[1..]),
         _ => cargo(&command, args),
     }
     ExitCode::SUCCESS

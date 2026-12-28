@@ -1964,6 +1964,8 @@ impl<'a> P<'a> {
     }
     fn statement(&mut self) -> R<Id> {
         let tok = self.tok();
+        // A macro's `$s:stmt` needs no `;` after it.
+        let begin = self.p;
         let mut outer = 0;
         if self.is_kw(0, kw::super_) && self.is_kw(1, kw::let_) {
             self.p += 1;
@@ -1971,8 +1973,8 @@ impl<'a> P<'a> {
         }
         if self.is_kw(0, kw::let_) {
             let x = self.let_statement(outer)?;
-            if self.k(0) != EOF {
-                self.want(b';', "expected `;`")?;
+            if self.k(0) != EOF && !self.eat(b';') && !self.t.all_at(begin).any(|e| e == self.p) {
+                return self.err("expected `;`");
             }
             return Ok(x);
         }
@@ -2011,7 +2013,7 @@ impl<'a> P<'a> {
             // The event of this call; its arguments are not read yet.
             e.what = What::Call(As::Statements);
         }
-        if self.eat(b';') {
+        if self.eat(b';') || self.t.all_at(begin).any(|e| e == self.p) && !matches!(self.k(0), b'}' | EOF) {
             x = self.node(K::Semi, tok, x, 0);
         } else if !matches!(self.k(0), b'}' | EOF) && !self.is_block_like(x) {
             return self.err("expected `;` or `}`");

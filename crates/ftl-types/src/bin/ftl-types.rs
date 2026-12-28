@@ -53,7 +53,7 @@ fn run() {
     // Of the standard library, and of everything else.
     let mut parts = [(0, 0.0); 2];
     let mut crates = vec![(0, 0.0, 0); s.crates.len()];
-    let mut why: BTreeMap<&str, (usize, String)> = BTreeMap::new();
+    let mut why: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let only = std::env::var("FTL_ONLY").ok();
     let (mut nodes, mut missing) = (0, BTreeMap::new());
     let trace = std::env::var_os("FTL_TRACE").is_some();
@@ -84,7 +84,7 @@ fn run() {
         let place_of_body = || s.locate(ast.tokens.start[ast.nodes[def.node as usize].tok as usize]);
         for (what, list) in [("unmet bound", std::mem::take(&mut c.i.failed)), ("undecided bound", std::mem::take(&mut c.i.pending))] {
             for w in list {
-                why.entry(what).or_default().0 += 1;
+                why.entry(what.to_string()).or_default().0 += 1;
                 if std::env::var("FTL_WHY").is_ok_and(|w| what.contains(&w)) {
                     println!("{what}: {} {}", place_of_body(), c.show_need(w));
                 }
@@ -94,8 +94,10 @@ fn run() {
             println!("slow: {} {} {:.0} ms", s.locate(ast.tokens.start[ast.nodes[def.node as usize].tok as usize]), s.names.get(def.name), ms(t));
         }
         clean += b.errors.is_empty() as usize;
-        for &(a, n, what) in &b.errors {
-            let e = why.entry(what).or_default();
+        for (a, n, what) in &b.errors {
+            let (a, n) = (*a, *n);
+            // Without the types.
+            let e = why.entry(what.split(['`', ':']).next().unwrap_or("").trim_end().to_string()).or_default();
             e.0 += 1;
             if std::env::var("FTL_WHY").is_ok_and(|w| what.contains(&w)) {
                 let tok = s.asts[a as usize].nodes[n as usize].tok;

@@ -133,5 +133,8 @@ fn values_become_trait_objects() {
 
 #[test]
 fn mistakes_are_noticed() {
-    assert_eq!(check("mistakes", "fn f() { let a: u8 = \"\"; a.nothing(); }"), "a: u8; error: mismatched types; error: no such method");
+    assert_eq!(
+        check("mistakes", "fn f() { let a: u8 = \"\"; a.nothing(); }"),
+        "a: u8; error: mismatched types: expected `u8`, found `&str`; error: no method `nothing` for `u8`"
+    );
 }

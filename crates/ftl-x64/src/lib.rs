@@ -9,7 +9,7 @@ mod regalloc;
 mod unwind;
 
 pub use codegen::compile_function;
-pub use elf::{Names, write_object, write_program};
+pub use elf::{Names, Parts, Place, Wanted, compile_all, is_apart, places, write_object, write_program};
 
 use ftl_ir::Sym;
 

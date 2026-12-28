@@ -6,7 +6,7 @@
 //! start, 1 at the end, 2 while it runs and after a panic, and from 3 on the place where it waits.
 
 use crate::cfg::{Graph, last};
-use crate::share::Shared;
+use crate::share::{Flag, Shared, known_flags};
 use crate::util::Map;
 use ftl_ir::*;
 
@@ -74,6 +74,8 @@ pub fn split(f: &mut Function, me: u32, cx: u32, state: (u64, Ty)) -> (u64, u32)
     }
     frame.retain(|v| used.contains_key(v));
     let shared = Shared::new(f, &frame);
+    shared.needless().for_each(|v| frame.retain(|x| *x != v));
+    let flags = known_flags(f, &mut frame, &waits);
 
     // The entry keeps what every call needs; the rest of it runs once.
     let start = f.new_block();
@@ -125,7 +127,7 @@ pub fn split(f: &mut Function, me: u32, cx: u32, state: (u64, Ty)) -> (u64, u32)
     assert!(state.1.size() > 1 || waits.len() < 250, "the state of a future has too few bits");
     // One block after each place to wait, where it goes on.
     let mut again = vec![];
-    for &b in &waits {
+    for (&b, flags) in waits.iter().zip(flags) {
         let r = f.new_block();
         let v = *f.blocks[b.idx()].last().unwrap();
         let Op::Suspend { resume, drop, .. } = &mut f.insts[v.idx()].op else { unreachable!() };
@@ -133,6 +135,15 @@ pub fn split(f: &mut Function, me: u32, cx: u32, state: (u64, Ty)) -> (u64, u32)
         (*resume, *drop) = (r, r);
         rename(f, go, b, r);
         rename(f, gone, b, r);
+        for Flag { at: ptr, on, mark } in flags {
+            let op = if mark {
+                Op::Mark { ptr, on }
+            } else {
+                let val = f.push(r, Op::Const(on as u64), Some(Ty::I8));
+                Op::Store { ptr, val }
+            };
+            f.push(r, op, None);
+        }
         let zero = f.push(r, Op::Const(0), Some(Ty::I64));
         let c = f.push(r, Op::Cmp(Cmp::Eq, cx, zero), Some(Ty::I8));
         f.push(r, Op::CondBr { cond: c, t: gone, f: go }, None);
@@ -192,7 +203,7 @@ pub fn split(f: &mut Function, me: u32, cx: u32, state: (u64, Ty)) -> (u64, u32)
         }
     }
     let (places, end) = shared.places(s.f, s.size);
-    s.slot.extend(shared.which.iter().copied().zip(places));
+    s.slot.extend(shared.which.iter().zip(places).filter_map(|(v, p)| Some((*v, p?))));
     s.size = end;
     s.find();
     s.rewrite();

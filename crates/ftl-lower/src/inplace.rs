@@ -23,12 +23,14 @@ pub mod flag {
     pub const NEVER: u16 = 32;
     pub const ALWAYS: u16 = 64;
     pub const HINT: u16 = 128;
+    /// Its arithmetic is checked if that of the program is.
+    pub const CHECKED: u16 = 256;
 }
 
 impl Low<'_> {
     /// Attributes of a function that are asked for again and again, read once.
     pub fn flags(&self, d: u32) -> u16 {
-        if self.c.r.defs[d as usize].attrs == 0 {
+        if self.c.r.defs[d as usize].attrs == 0 && !self.asks_for_checks(d) {
             return flag::READ;
         }
         if let Some(&f) = self.flags.borrow().get(d as usize)
@@ -44,13 +46,29 @@ impl Low<'_> {
         all[d as usize] = f;
         f
     }
+    /// Whether a function of `core`, or a closure in it, has `#[rustc_inherit_overflow_checks]`.
+    fn asks_for_checks(&self, d: u32) -> bool {
+        let r = &self.c.r;
+        let def = r.defs[d as usize];
+        let unit = &r.s.crates[def.krate as usize].unit;
+        if !r.s.checked || unit.name != "core" || !unit.dir.ends_with("library") || def.kind != ftl_syntax::Kind::Fn {
+            return false;
+        }
+        let Some(name) = r.s.names.find(b"rustc_inherit_overflow_checks") else { return false };
+        let ast = r.ast(def.ast);
+        let t = &ast.tokens;
+        let mut on = false;
+        r.s.attributes(def.krate as usize, ast, def.attrs, |k| on |= t.data[k] == name && t.kind[k] == ftl_syntax::lex::IDENT);
+        let body = ast.nodes[ast.list(ast.nodes[def.node as usize].a)[4] as usize].tok as usize;
+        on || t.kind[body] == b'{' && (body..t.data[body] as usize).any(|k| t.data[k] == name && t.kind[k] == ftl_syntax::lex::IDENT)
+    }
     fn read_flags(&self, d: u32) -> u16 {
         use ftl_syntax::lex::IDENT;
         let names = &self.c.r.s.names;
         let def = self.c.r.defs[d as usize];
         let ast = self.c.r.ast(def.ast);
         let t = &ast.tokens;
-        let mut f = flag::READ;
+        let mut f = flag::READ | if self.asks_for_checks(d) { flag::CHECKED } else { 0 };
         self.c.r.s.attributes(def.krate as usize, ast, def.attrs, |mut k| {
             if t.kind[k] == IDENT && t.kind[k + 1] == b'(' && names.get(t.data[k]) == "unsafe" {
                 k += 2;

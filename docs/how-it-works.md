@@ -16,7 +16,7 @@ This page is for people who want to change ftlr, or wonder where the speed comes
 - **Generic code is compiled once per program**, not once per crate that uses it.
 - **There is one intermediate representation** between types and machine code. rustc has several (HIR, THIR, MIR, LLVM
   IR, and LLVM's machine IR), each with conversions and checks.
-- **Nothing is written in between.** There is no crate metadata to encode and decode, and a single object file to link.
+- **Nothing is written in between.** There is no crate metadata to encode and decode, and only one or two object files to link.
 - **The standard library is ready in memory.** The first run compiles what most programs use and writes the
   memory of the compiler to a file, *the image*. Every later run maps that file, copy on write, and goes on from there.
 - **The data is simple.** Syntax trees and instructions are flat arrays with indices, and memory is hardly ever
@@ -24,28 +24,34 @@ This page is for people who want to change ftlr, or wonder where the speed comes
 - **Less is checked.** There is no borrow checker, and errors in a program are only found when they are in the way.
   This is a real part of the difference, so use `cargo check` next to ftlr.
 
-What it costs: when a crate changes, all programs that use it are compiled as a whole again, unless there is a kept
-build.
+What it costs: without a kept build, all programs that use a crate are compiled as a whole again when it changes.
 
 ## Kept builds
 
 The memory of the compiler can be written to a file not only with the library in it, but with a whole program, too.
 That is how ftlr builds quickly after a change (`kept.rs` in `cargo-ftlr`):
 
-1. The first build of a program only notes what each of its crates is made of.
-2. If some crates are different the next time, that build is an ordinary one. After it, a process in the background
-   compiles the program once more and writes an image of it: first all other crates, then the ones that changed and all
-   that use them, which are left open.
-3. Builds in which nothing but open crates changed start from that image. They load the open crates again and make only
-   the functions that have to do with them; everything else is there as machine code already.
+1. When a debug build has made all functions of a program, the compiler splits in two (`fork`). One half goes on and
+   writes the object file as usual. The other one writes the memory to a file, an image, with a low priority and while
+   nobody waits for it.
+2. Next to the image is a list of the crates in it: a hash of each one's arguments, files and variables.
+3. The next build compares that with what the crates are made of now. It starts from the image and compiles only crates
+   that are different or new, and those that use them.
+4. The object file of the first build stays, too. The linker gets it together with a small one that has only what is
+   new: functions that the program did not need before, those of the changed crates, and what has to be written each
+   time, such as statics with a section of their own.
 
-The open crates are in the image as well, since they decide which generic functions of others are needed. Nothing sees
-them any more: names and impls are only found in crates that a crate uses, and those now are the new ones.
+The old version of a crate is still in the image. Nothing sees it any more: names and impls are only found in crates that a
+crate uses, and those now are the new ones.
 
-If any other crate changes, the image does not fit and the next one leaves that crate open, too. Images are made one at a
-time, with a low priority, only with 4 GB of memory and 10 GB of disk to spare, and never for a program that needs more
-memory than that to compile. A crate that defines functions for others by their names (`#[no_mangle]`) cannot be left open. Cargo decides
-whether there are kept builds at all: they are off for `--release` and with `incremental = false`.
+So a new dependency, or a function of a crate that nothing called before, costs only what is new, and an image also
+serves other programs with the same crates, such as the tests of a package. There is a new image when the old one has
+less in common with the program than it could have; it refers to the image of the library for whatever is the same there.
+
+An image cannot be used if a crate changed that defines functions for others by their names (`#[no_mangle]`), as those
+others have them already. Images are only made if there is memory for all of the program at once, and 10 GB of disk to
+spare. Cargo decides whether there are kept builds at all: they are off for `--release` and with
+`incremental = false`.
 
 ## The parts
 
@@ -113,4 +119,5 @@ With `FTL_VERIFY=1`, the instructions of every function are checked when it is m
 | `FTL_TYPES=1` | says more in errors about types |
 | `FTL_IMAGE=0` | does not use the image |
 | `FTLR_WAIT=1` | builds end only when the next one can go on from them, and tell whether they went on from an image |
+| `FTLR_TIMES=FILE` | adds how long the steps of a build took to a file |
 | `FTL_PROGRESS=1` | tells what the compiler is doing, for very large programs |

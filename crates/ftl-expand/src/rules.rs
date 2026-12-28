@@ -113,6 +113,8 @@ enum T {
 
 pub struct Rule {
     pattern: Vec<M>,
+    /// Whether a repetition may take what belongs to the next round, or to what follows it.
+    unsure: bool,
     vars: usize,
     body: Vec<T>,
 }
@@ -148,7 +150,8 @@ pub fn compile(t: &Tokens, names: &Names, open: usize, edition: u32, inner: bool
         let mut c = Compiler { t, names, vars: vec![], or: edition >= 2021, inner };
         let pattern = c.pattern(pattern + 1, t.data[pattern] as usize)?;
         let body = c.body(body + 1, t.data[body] as usize)?;
-        rules.push(Rule { pattern, vars: c.vars.len(), body });
+        let unsure = is_unsure(t, &pattern, &[]);
+        rules.push(Rule { pattern, unsure, vars: c.vars.len(), body });
         Ok(())
     };
     let end = t.data[open] as usize;
@@ -181,6 +184,61 @@ pub fn compile(t: &Tokens, names: &Names, open: usize, edition: u32, inner: bool
         }
     }
     Ok(rules)
+}
+
+/// The tokens that a pattern may begin with, and whether it may be nothing.
+fn starts(t: &Tokens, pattern: &[M], out: &mut Vec<(u8, u32)>) -> bool {
+    for m in pattern {
+        match m {
+            &M::Token(at, _) => {
+                let k = t.kind[at as usize];
+                out.push((k, if matches!(k, IDENT | LIFETIME) { t.data[at as usize] } else { 0 }));
+                return false;
+            }
+            &M::Bracket(k, _) => {
+                out.push((k, 0));
+                return false;
+            }
+            M::Var(_, Frag::Parsed(Fragment::Vis, _)) => {}
+            M::Var(..) => return false,
+            M::Repeat { body, op, .. } => {
+                if !starts(t, body, out) && *op == b'+' {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether the next token alone may not tell if there is another round of some repetition: after
+/// `$(, $name:ident $(,)?)*` a comma may be the last one, or the first of the next round.
+fn is_unsure(t: &Tokens, pattern: &[M], after: &[(u8, u32)]) -> bool {
+    pattern.iter().enumerate().any(|(k, m)| match m {
+        M::Bracket(_, body) => is_unsure(t, body, &[]),
+        M::Repeat { body, sep, op, .. } => {
+            let rest = &pattern[k + 1..];
+            let mut follow = vec![];
+            // The usual `$(,)?` at the end is no problem.
+            let usual = after.is_empty() && matches!(rest, [M::Repeat { body, op: b'?', .. }] if matches!(body[..], [M::Token(..)]));
+            if !usual && starts(t, rest, &mut follow) {
+                follow.extend(after);
+            }
+            let mut next = vec![];
+            starts(t, body, &mut next);
+            if let Some((at, _)) = sep {
+                next.push((t.kind[*at as usize], 0));
+            }
+            if next.iter().any(|x| follow.contains(x)) {
+                return true;
+            }
+            if *op != b'?' {
+                follow.extend(if sep.is_some() { &next[next.len() - 1..] } else { &next[..] });
+            }
+            is_unsure(t, body, &follow)
+        }
+        _ => false,
+    })
 }
 
 impl Compiler<'_> {
@@ -341,14 +399,22 @@ impl Compiler<'_> {
     }
 }
 
+/// What comes after a part of a pattern: gets the place, and tells whether all of the rest matches.
+type Then<'a, 'b> = &'a mut dyn FnMut(&mut Matcher<'b>, usize, &mut [B]) -> bool;
+
+/// So many steps are enough for any macro that has a meaning.
+const MOST_STEPS: usize = 1 << 21;
+
 struct Matcher<'a> {
+    /// How many steps `seek` has made.
+    steps: usize,
     def: &'a Tokens,
     t: &'a Tokens,
     text: &'a str,
     fragments: Fragments<'a>,
 }
 
-impl Matcher<'_> {
+impl<'b> Matcher<'b> {
     fn same(&self, at: u32, n: u8, p: usize) -> bool {
         let (d, t) = (self.def, self.t);
         let at = at as usize;
@@ -388,26 +454,8 @@ impl Matcher<'_> {
                     *p = close + 1;
                 }
                 &M::Var(v, f) => {
-                    let Some((to, group)) = self.fragment(f, *p, end) else { return false };
-                    // No bracket for a single token, or for what has one already.
-                    let whole = to <= *p + 1
-                        || group == WHOLE && self.t.whole_at(*p) == Some(to)
-                        || (matches!(self.t.kind[*p], GROUP | TYPE_GROUP) && self.t.data[*p] as usize + 1 == to);
-                    // Procedural macros see that a token is what an `$e:expr` stands for.
-                    let single = to == *p + 1 && group != 0;
-                    out[v as usize] = B::Tokens(
-                        *p as u32,
-                        to as u32,
-                        if group == NAME {
-                            NAME
-                        } else if single {
-                            WHOLE
-                        } else if whole {
-                            0
-                        } else {
-                            group
-                        },
-                    );
+                    let Some((to, b)) = self.var(f, *p, end) else { return false };
+                    out[v as usize] = b;
                     *p = to;
                 }
                 M::Repeat { vars, body, sep, op } => {
@@ -450,6 +498,84 @@ impl Matcher<'_> {
             }
         }
         true
+    }
+    /// Where a variable ends, and what it stands for.
+    fn var(&mut self, f: Frag, p: usize, end: usize) -> Option<(usize, B)> {
+        let (to, group) = self.fragment(f, p, end)?;
+        // No bracket for a single token, or for what has one already.
+        let whole = to <= p + 1
+            || group == WHOLE && self.t.whole_at(p) == Some(to)
+            || (matches!(self.t.kind[p], GROUP | TYPE_GROUP) && self.t.data[p] as usize + 1 == to);
+        // Procedural macros see that a token is what an `$e:expr` stands for.
+        let single = to == p + 1 && group != 0;
+        let around = match group {
+            NAME => NAME,
+            _ if single => WHOLE,
+            _ if whole => 0,
+            g => g,
+        };
+        Some((to, B::Tokens(p as u32, to as u32, around)))
+    }
+    /// As `run`, but if what follows does not match, it goes back and tries less of a repetition.
+    fn seek(&mut self, pattern: &[M], p: usize, end: usize, out: &mut [B], then: Then<'_, 'b>) -> bool {
+        self.steps += 1;
+        if self.steps > MOST_STEPS {
+            return false;
+        }
+        let Some((m, rest)) = pattern.split_first() else { return then(self, p, out) };
+        match m {
+            &M::Token(at, n) => p < end && self.same(at, n, p) && self.seek(rest, p + n as usize, end, out, then),
+            M::Bracket(k, body) => {
+                if p >= end || self.t.kind[p] != *k {
+                    return false;
+                }
+                let close = self.t.data[p] as usize;
+                self.seek(body, p + 1, close, out, &mut |s, q, out| q == close && s.seek(rest, close + 1, end, out, then))
+            }
+            &M::Var(v, f) => {
+                let Some((to, b)) = self.var(f, p, end) else { return false };
+                out[v as usize] = b;
+                self.seek(rest, to, end, out, then)
+            }
+            M::Repeat { .. } => self.rounds(m, rest, &mut vec![], p, end, out, then),
+        }
+    }
+    /// The rounds of a repetition after those in `all`, and then the rest of the pattern.
+    #[allow(clippy::too_many_arguments)]
+    fn rounds(&mut self, m: &M, rest: &[M], all: &mut Vec<Vec<B>>, p: usize, end: usize, out: &mut [B], then: Then<'_, 'b>) -> bool {
+        let M::Repeat { vars, body, sep, op } = m else { unreachable!() };
+        let range = vars.0 as usize..vars.1 as usize;
+        let from = match sep {
+            _ if *op == b'?' && !all.is_empty() => None,
+            &Some((at, n)) if !all.is_empty() => (p < end && self.same(at, n, p)).then_some(p + n as usize),
+            _ => Some(p),
+        };
+        if let Some(from) = from {
+            let more = self.seek(body, from, end, out, &mut |s, q, out| {
+                // A part may be nothing, but not without a separator.
+                if q == p && !matches!(sep, &Some((at, n)) if q < end && s.same(at, n, q)) {
+                    return false;
+                }
+                all.push(range.clone().map(|k| std::mem::replace(&mut out[k], B::None)).collect());
+                let fits = s.rounds(m, rest, all, q, end, out, then);
+                // The same round may come again with another end.
+                let round = all.pop().unwrap();
+                if !fits {
+                    out[range.clone()].iter_mut().zip(round).for_each(|(o, b)| *o = b);
+                }
+                fits
+            });
+            if more {
+                return true;
+            }
+        }
+        if *op == b'+' && all.is_empty() {
+            return false;
+        }
+        for (n, k) in range.enumerate() {
+            out[k] = B::Many(all.iter().map(|round| round[n].clone()).collect());
+        }
+        self.seek(rest, p, end, out, then)
     }
     fn fragment(&mut self, f: Frag, p: usize, end: usize) -> Option<(usize, u8)> {
         let t = self.t;
@@ -708,12 +834,20 @@ pub const MIXED: u32 = 1 << 31;
 /// Applies the first rule that matches.
 pub fn expand(rules: &[Rule], call: &Call, names: &mut Names, text: &mut String, mixed: &mut Vec<(u32, u32)>) -> R<Tokens> {
     debug_assert!(call.args.kind.last() == Some(&EOF));
-    let mut m = Matcher { def: call.def, t: call.args, text, fragments: Fragments::new(call.args) };
+    let mut m = Matcher { steps: 0, def: call.def, t: call.args, text, fragments: Fragments::new(call.args) };
     for r in rules {
         let mut binds = vec![B::None; r.vars];
         let mut p = call.range.start;
-        if !m.run(&r.pattern, &mut p, call.range.end, &mut binds) || p != call.range.end {
-            continue;
+        let end = call.range.end;
+        if !m.run(&r.pattern, &mut p, end, &mut binds) || p != end {
+            if !r.unsure {
+                continue;
+            }
+            binds.fill(B::None);
+            m.steps = 0;
+            if !m.seek(&r.pattern, call.range.start, end, &mut binds, &mut |_, p, _| p == end) {
+                continue;
+            }
         }
         let mut w = Writer {
             def: call.def,

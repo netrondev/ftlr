@@ -29,12 +29,12 @@ pub enum Kind {
     /// The type of a function or constructor by itself.
     FnDef(u32, List),
     /// Parameters, and at last the result; whether it follows the rules of C.
-    FnPtr(List, bool),
+    FnPtr(List, bool, Binds),
     /// Its number, and the arguments of the item that it is in.
     Closure(u32, List),
     /// Trait, its arguments without `Self`, and pairs of `Name` and type: first other traits such as
     /// `Send`, with `()`, and then what associated types are.
-    Dyn(u32, List, List),
+    Dyn(u32, List, List, Binds),
     /// Place among the arguments of its item, and its number.
     Param(u32, u32),
     /// `<T as Trait<..>>::Name`, which nothing more is known about: the arguments of the trait and its own.
@@ -56,6 +56,23 @@ pub enum Kind {
     /// that it is in. As far as inference is concerned, it equals any other.
     Anon(u32, List),
 }
+
+/// Which lifetimes a function pointer or trait object binds: 0, or the number of a text in `Cx`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Binds([u8; 3]);
+
+impl Binds {
+    pub fn new(n: u32) -> Self {
+        let [a, b, c, high] = n.to_le_bytes();
+        // With more than that, some are not told apart.
+        if high == 0 { Binds([a, b, c]) } else { Binds::default() }
+    }
+    pub fn number(self) -> u32 {
+        let [a, b, c] = self.0;
+        u32::from_le_bytes([a, b, c, 0])
+    }
+}
+const _: () = assert!(size_of::<Kind>() == 24);
 
 pub const INFER: u8 = 1;
 pub const PARAM: u8 = 2;
@@ -201,13 +218,13 @@ impl Types {
             self.known[k] = x;
         }
     }
-    /// Makes room for as many types again as there are.
-    pub fn reserve(&mut self) {
-        self.kinds.reserve(self.kinds.len());
-        self.flags.reserve(self.flags.len());
-        self.room_for_types(self.kinds.len() * 2);
-        self.pool.reserve(self.pool.len());
-        self.room_for_lists(self.taken * 2);
+    /// Makes room for more: one `part`th of what there is.
+    pub fn reserve(&mut self, part: usize) {
+        self.kinds.reserve(self.kinds.len() / part);
+        self.flags.reserve(self.flags.len() / part);
+        self.room_for_types(self.kinds.len() + self.kinds.len() / part);
+        self.pool.reserve(self.pool.len() / part);
+        self.room_for_lists(self.taken + self.taken / part);
     }
     /// The value of a constant of type `of` as an argument.
     pub fn number(&mut self, v: u128, of: Ty) -> Ty {
@@ -239,13 +256,13 @@ impl Types {
             Kind::Param(..) => PARAM,
             Kind::Ref(_, t) | Kind::Ptr(_, t) | Kind::Slice(t) | Kind::Pat(t, _) => of(self, t),
             Kind::Array(t, n) => of(self, t) | of(self, n),
-            Kind::Adt(_, l) | Kind::Tuple(l) | Kind::FnDef(_, l) | Kind::FnPtr(l, _) => all(self, l),
+            Kind::Adt(_, l) | Kind::Tuple(l) | Kind::FnDef(_, l) | Kind::FnPtr(l, ..) => all(self, l),
             Kind::Closure(_, l) => all(self, l) | CLOSURE,
             Kind::Assoc(_, l) => all(self, l) | ALIAS,
             Kind::Opaque(_, l) => all(self, l) | HIDDEN,
             // `normalize` puts its value there.
             Kind::Anon(_, l) => all(self, l) | ALIAS | HIDDEN,
-            Kind::Dyn(_, l, m) => all(self, l) | all(self, m),
+            Kind::Dyn(_, l, m, _) => all(self, l) | all(self, m),
             _ => 0,
         };
         let t = Ty(self.kinds.len() as u32);
@@ -272,10 +289,10 @@ impl Types {
             Kind::FnDef(d, l) => Kind::FnDef(d, self.map_list(l, f)),
             Kind::Closure(d, l) => Kind::Closure(d, self.map_list(l, f)),
             Kind::Anon(d, l) => Kind::Anon(d, self.map_list(l, f)),
-            Kind::FnPtr(l, c) => Kind::FnPtr(self.map_list(l, f), c),
+            Kind::FnPtr(l, c, b) => Kind::FnPtr(self.map_list(l, f), c, b),
             Kind::Opaque(d, l) => Kind::Opaque(d, self.map_list(l, f)),
             Kind::Assoc(d, l) => Kind::Assoc(d, self.map_list(l, f)),
-            Kind::Dyn(d, l, m) => Kind::Dyn(d, self.map_list(l, f), self.map_list(m, f)),
+            Kind::Dyn(d, l, m, b) => Kind::Dyn(d, self.map_list(l, f), self.map_list(m, f), b),
             _ => return t,
         };
         if k == old { t } else { self.make(k) }

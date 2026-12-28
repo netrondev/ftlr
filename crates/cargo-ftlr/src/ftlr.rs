@@ -5,12 +5,15 @@
 //!
 //! The first run makes an image of the compiler's memory with the standard library in it, which
 //! later runs start from. It is made again when the compiler or the records change. `FTL_IMAGE`
-//! is where it is (`image` among the records of the library if not set), or `0` for none.
+//! is where it is (`image` among the records of the library if not set), or `0` for none. Programs with
+//! overflow checks have another one, with `-checked` after its name; `FTL_CHECKED=1` is for PROGRAM.rs.
 //!
-//! `FTL_KEPT` is an image of an earlier build of the same program that `--keep` made, with everything but
-//! the crates in `FTL_CHANGED` (their hashes, with commas between them). These are loaded again. As they
-//! were they stay in that memory, too, but no other crate sees them. Whoever sets this knows that nothing
-//! else changed.
+//! `FTL_KEEP` is where the build writes an image of its own memory, for later ones to go on from: a copy of the
+//! process does that while the rest of the build goes on. It holds `FTL_KEEP` with `.lock` after it for as long.
+//!
+//! `FTL_KEPT` is such an image. The crates in `FTL_CHANGED` (their hashes, with commas between them) are
+//! loaded again, and those that it does not have. As they were they stay in that memory, too, but no other
+//! crate sees them. Whoever sets this knows that nothing else changed.
 //!
 //! It stops with an error when it needs more than `FTL_MEMORY` GB, or, without that, when the system
 //! has nearly no memory left.
@@ -27,7 +30,7 @@ use std::time::Instant;
 
 use ftl_alloc::image;
 use ftl_expand::Session;
-use ftl_expand::recorded::{Library, Record};
+use ftl_expand::recorded::{Library, is_checked};
 use ftl_lower::Low;
 use ftl_resolve::{Resolver, To, VALUE};
 use ftl_syntax::Kind;
@@ -75,9 +78,9 @@ unsafe fn __rg_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
 ";
 
 impl State {
-    fn new(records: &Path) -> State {
+    fn new(records: &Path, checked: bool) -> State {
         let mut session = Session::default();
-        let library = Library::load(&mut session, records);
+        let library = Library::load(&mut session, records, checked);
         State { session: Box::into_raw(Box::new(session)), library, low: None }
     }
     /// Loads more crates.
@@ -268,14 +271,19 @@ fn id(records: &Path, more: u64) -> u64 {
     h.finish()
 }
 
-fn make_image(records: &Path, file: &Path, id: u64) {
+/// The library image for programs with overflow checks is another one.
+fn image_for(common: &Path, checked: bool) -> PathBuf {
+    if checked { PathBuf::from(format!("{}-checked", common.display())) } else { common.into() }
+}
+
+fn make_image(records: &Path, file: &Path, checked: bool) {
     let source = file.with_extension("common.rs");
     std::fs::write(&source, COMMON).unwrap();
     // SAFETY: what this thread has from before lives until the process ends.
     if !unsafe { image::begin() } {
         return eprintln!("the memory for the library image is taken");
     }
-    let mut state = Box::new(State::new(records));
+    let mut state = Box::new(State::new(records, checked));
     let mut krate = 0;
     state.load(|l, s| krate = l.file(s, "ftl_common", &source));
     state.resolve();
@@ -290,61 +298,91 @@ fn make_image(records: &Path, file: &Path, id: u64) {
     low.program(Some(main));
     low.prepare();
     low.problems.clear();
-    low.reserve();
-    state.load(|_, s| s.reserve());
+    low.reserve(8, 1);
+    state.load(|_, s| s.reserve(1));
     state.resolve();
-    if let Err(e) = image::save(file, id, Box::into_raw(state) as *mut u8) {
+    if let Err(e) = image::save(file, id(records, checked as u64), Box::into_raw(state) as *mut u8) {
         eprintln!("the library image cannot be written: {e}");
     }
 }
 
-/// Compiles a program once more, in a process that then writes its memory to a file, for builds in which
-/// only some crates change: `ftlr LIBRARY --keep LIBRARY-IMAGE BUILD-RECORDS CRATE CHANGED IMAGE`
-fn keep(library: &Path, args: &[String]) {
-    let [common, build, krate, changed, file] = args else { panic!("five arguments") };
-    let (build, file) = (Path::new(build), Path::new(file));
-    let refuse = |why: &str| -> ! {
-        eprintln!("this build is not kept: {why}");
-        std::process::exit(2)
-    };
-    let changes = |r: &Record| changed.split(',').any(|c| r.hash == c);
-    // SAFETY: as in `run`.
-    let Some(p) = (unsafe { image::load(Path::new(common), id(library, 0)) }) else { refuse("the image of the library cannot be used") };
-    // From here on, all that is allocated is in the image.
-    let mut state = unsafe { Box::from_raw(p as *mut State) };
-    // SAFETY: nothing changes the session while this is used.
-    let crates = |state: &State| unsafe { &*state.session }.crates.len() as u32;
-    let first = crates(&state);
-    state.load(|l, s| l.build(s, build, |r| !changes(r)));
-    let exported = state.resolve().exported().clone();
-    let from = crates(&state);
-    let mut number = 0;
-    state.load(|l, s| {
-        l.build(s, build, changes);
-        number = l.of_hash(krate).expect("the program is among those that change");
-    });
-    // Others may use what they give a name to, and would go on to use what it was.
-    if state.resolve().exported().iter().any(|e| exported.get(e.0) != Some(e.1)) {
-        refuse("a crate that changes defines functions for others by their names");
+unsafe extern "C" {
+    fn fork() -> i32;
+    fn setsid() -> i32;
+    fn dup2(from: i32, to: i32) -> i32;
+    fn nice(more: i32) -> i32;
+    fn _exit(code: i32) -> !;
+}
+
+/// Where the image of this build goes, if it can have one: the file, and one that is locked while it is written.
+fn place_to_keep() -> Option<(PathBuf, std::fs::File)> {
+    let file = PathBuf::from(std::env::var_os("FTL_KEEP")?);
+    let lock = std::fs::File::create(file.with_extension("lock")).ok()?;
+    lock.try_lock().ok()?;
+    Some((file, lock))
+}
+
+/// Whether there is memory for all of a program at once. Without that, what is not needed any more is given
+/// back on the way, and nothing is left to be kept.
+fn may_stay() -> bool {
+    /// How much is needed for each byte so far, in halves.
+    const MORE: usize = 3;
+    let (now, given) = (ftl_alloc::resident(), std::env::var("FTL_MEMORY").ok().and_then(|n| n.parse::<usize>().ok()));
+    match given {
+        Some(gb) => now / 2 * MORE < gb << 30,
+        None => ftl_alloc::available().is_none_or(|free| now / 2 * (MORE - 2) + (1 << 30) < free),
     }
-    let Some(main) = state.entry(number, &file.with_extension("o")) else { refuse("it has no `main`") };
-    // With what runs its tests.
-    let to = crates(&state);
+}
+
+/// A file that belongs to an image, or to the object of a program.
+fn beside(p: &Path, ending: &str) -> PathBuf {
+    let mut name = p.as_os_str().to_owned();
+    name.push(ending);
+    name.into()
+}
+/// The objects that an image refers to, which are linked with whatever is built from it.
+fn objects(image: &Path, many: usize) -> Vec<PathBuf> {
+    let all = (0..many).flat_map(|k| [".o", ".asm.o"].map(|e| beside(image, &format!(".{k}{e}"))));
+    all.enumerate().filter(|(k, p)| k % 2 == 0 || p.exists()).map(|(_, p)| p).collect()
+}
+
+/// What the process that writes an image has to know.
+struct Stays {
+    image: PathBuf,
+    id: u64,
+    aside: ftl_lower::Aside,
+    /// The name of the object with what is new, and where that is in it.
+    object: String,
+    places: Vec<(u32, ftl_x64::Place)>,
+}
+
+/// Splits off a process that writes an image of all this to a file. Nobody waits for it.
+fn keep(state: &mut Box<State>, stays: &mut Option<Stays>) {
+    // SAFETY: this process has no other threads now, so that nothing is in the middle of something.
+    if unsafe { fork() } != 0 {
+        return;
+    }
+    // Cargo waits until nobody has its pipes any more, and Ctrl-C is not meant for this.
+    if let Ok(none) = std::fs::File::options().read(true).write(true).open("/dev/null") {
+        // SAFETY: only change what this process has open, and its place among others.
+        unsafe {
+            (0..3).for_each(|k| _ = dup2(std::os::fd::AsRawFd::as_raw_fd(&none), k));
+            setsid();
+            nice(10);
+        }
+    }
     let low = state.low.as_mut().unwrap();
-    low.c.i.krate = low.c.r.defs[main as usize].krate;
-    low.program_to_keep(main);
-    if !low.problems.is_empty() {
-        refuse("it has mistakes");
-    }
-    low.prepare();
-    low.go_on_without(first, from..to);
-    *low.exported() = exported;
-    low.reserve();
-    state.load(|_, s| s.reserve());
-    state.resolve();
-    if let Err(e) = image::save(file, id(library, 0), Box::into_raw(state) as *mut u8) {
-        refuse(&e.to_string());
-    }
+    let Stays { image, id, aside, object, places } = stays.take().unwrap();
+    low.stay(aside, Some(object), &places);
+    low.reserve(0, 4);
+    state.load(|_, s| s.reserve(4));
+    let low = state.low.as_mut().unwrap();
+    // SAFETY: as in `resolve`.
+    low.c.r.s = unsafe { &*state.session };
+    // The memory that this has belongs to the image.
+    let done = image::save(&image, id, &raw mut **state as *mut u8).is_ok();
+    // SAFETY: ends this process without anything that the other one still has to do.
+    unsafe { _exit(if done { 0 } else { 1 }) }
 }
 
 /// A line for each file and variable that may be different the next time, with the hash of the crate that uses it.
@@ -378,7 +416,7 @@ fn give_up(name: &str, errors: &[String]) -> ! {
     if errors.len() > SHOWN {
         eprintln!("error: .. and {} more", errors.len() - SHOWN);
     }
-    eprintln!("error: ftlr cannot compile `{name}`; `cargo check` tells whether the mistake is in the program or in ftlr");
+    eprintln!("note: if `cargo check` finds nothing wrong with `{name}`, this is a mistake in ftlr");
     std::process::exit(1)
 }
 
@@ -386,29 +424,27 @@ fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let records = Path::new(&args[0]);
     if args[1] == "--image" {
-        return make_image(records, Path::new(&args[2]), id(records, 0));
-    }
-    if args[1] == "--keep" {
-        return keep(records, &args[2..]);
+        return make_image(records, Path::new(&args[2]), args.len() > 3);
     }
     // For `cargo-ftlr`: what is not right is an error, told where people see it.
     let strict = std::env::var_os("FTL_STRICT").is_some();
     let start = Instant::now();
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
     let given = std::env::var("FTL_IMAGE").unwrap_or_default();
-    let common = if given.is_empty() { records.join("image") } else { PathBuf::from(&given) };
     let file = args[1].ends_with(".rs");
+    let checked = if file { std::env::var_os("FTL_CHECKED").is_some() } else { is_checked(Path::new(&args[1]), &args[2]) };
+    let common = image_for(&if given.is_empty() { records.join("image") } else { PathBuf::from(&given) }, checked);
+    let id = id(records, checked as u64);
     let mut state = None;
     // SAFETY: `id` is that of this executable, whose images have a `State`.
-    let load = |p: &Path, id: u64| unsafe { image::load(p, id).map(|p| Box::from_raw(p as *mut State)) };
+    let load = |p: &Path, id: u64| unsafe { image::load(p, id, Some(&common)).map(|p| Box::from_raw(p as *mut State)) };
     let own = std::env::var_os("FTL_KEPT").map(PathBuf::from).unwrap_or_default();
     let changed = std::env::var("FTL_CHANGED").unwrap_or_default();
     if !own.as_os_str().is_empty() {
-        state = load(&own, id(records, 0));
+        state = load(&own, id);
     }
     let kept = state.is_some();
     if given != "0" && !kept {
-        let id = id(records, 0);
         state = load(&common, id);
         // One makes it while the others wait.
         let lock = if state.is_none() { std::fs::File::create(format!("{}.lock", common.display())).ok().filter(|f| f.lock().is_ok()) } else { None };
@@ -418,7 +454,11 @@ fn run() {
         if state.is_none() {
             let t = Instant::now();
             // In another process, because this one has memory of its own already.
-            let _ = std::process::Command::new(std::env::current_exe().unwrap()).args([&args[0], "--image"]).arg(&common).status();
+            let _ = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&args[0], "--image"])
+                .arg(&common)
+                .args(checked.then_some("checked"))
+                .status();
             println!("the library image took {:.0} ms", ms(t));
             state = load(&common, id);
         }
@@ -426,16 +466,19 @@ fn run() {
     let from = if state.is_none() {
         None
     } else if kept {
-        Some((own.clone(), id(records, 0)))
+        Some((own.clone(), id))
     } else {
-        Some((common.clone(), id(records, 0)))
+        Some((common.clone(), id))
     };
-    let mut state = state.unwrap_or_else(|| Box::new(State::new(records)));
+    let mut state = state.unwrap_or_else(|| Box::new(State::new(records, checked)));
     let mapped = ms(start);
     // Its buffer is used until the end.
     let _ = std::io::stdout();
     let mark = ftl_alloc::mark();
     let mut krate = 0;
+    // SAFETY: nothing changes the session now.
+    let first = unsafe { &*state.session }.crates.len();
+    let mut parts = vec![];
     state.load(|l, s| {
         if file {
             let path = Path::new(&args[1]);
@@ -443,7 +486,7 @@ fn run() {
             let name = path.file_stem().map_or("main".into(), |n| n.to_string_lossy().replace('-', "_"));
             krate = l.file(s, &name, path);
         } else {
-            l.build(s, Path::new(&args[1]), |r| !kept || changed.split(',').any(|c| r.hash == c));
+            parts = l.build(s, Path::new(&args[1]), |r| !kept || changed.split(',').any(|c| r.hash == c));
             krate = l.of_hash(&args[2]).or_else(|| s.crates.iter().rposition(|c| c.unit.name == args[2])).unwrap();
         }
     });
@@ -455,6 +498,11 @@ fn run() {
         std::process::exit(0);
     }
     let loaded = ms(start);
+    if kept {
+        let mut gone = vec![true; first];
+        state.library.own.iter().chain(&parts).filter(|&&k| k < first).for_each(|&k| gone[k] = false);
+        state.low.as_mut().expect("an image has it").go_on_without(gone);
+    }
     let r = &state.resolve().c.r;
     let name = r.s.crates[krate].unit.name.clone();
     if strict {
@@ -506,12 +554,15 @@ fn run() {
     } else if no_main {
         low.c.i.krate = krate as u32;
     }
-    low.unwinds = !low.c.r.s.crates[krate].unit.cfg.contains(&("panic".into(), Some("abort".into())));
     let full = std::env::var_os("FTL_NOOPT").is_none() && std::env::var_os("FTL_QUICK").is_none();
+    // Only what was loaded, and what came after it, is where an image can be.
+    let place = if full && !check && main.is_some() && from.is_some() { place_to_keep() } else { None };
+    low.stays = place.is_some();
+    low.unwinds = !low.c.r.s.crates[krate].unit.cfg.contains(&("panic".into(), Some("abort".into())));
     if !full {
-        low.ready.clear();
+        low.start_over();
     }
-    let seen = match main {
+    let mut seen = match main {
         _ if !check => low.program(main),
         _ => low.library(krate as u32),
     };
@@ -527,22 +578,77 @@ fn run() {
             size_of::<ftl_types::tree::Expr>()
         );
     }
-    let assembly = low.assembly(&seen);
-    let (mut m, done) = low.finish(&seen);
-    let code = if full { std::mem::take(&mut low.code) } else { vec![] };
+    let globals = low.global_assembly();
     let problems = std::mem::take(&mut low.problems);
-    let names = low.names();
+    // With a place for an image, all is optimized before the process splits, so that both have it.
+    let mut before = None;
+    let place = place.filter(|_| problems.is_empty() && may_stay());
+    let failed = |e: String| -> ! {
+        eprintln!("error: {e}");
+        std::process::exit(1)
+    };
+    let ready;
+    // The object with all that later builds link again, if there is one: its file, its name, and where things are in it.
+    let mut stays = None;
+    let (mut m, done, syms, assembly) = if place.is_some() || kept && full && problems.is_empty() {
+        let lowered = ms(start);
+        let aside = low.make_ready();
+        ready = aside.ready;
+        let assembly = low.assembly(|s| aside.asm.contains(&s));
+        let mut syms = (aside.wanted.clone(), aside.apart.clone());
+        if let Some((image, lock)) = place {
+            let places = ftl_x64::places(&low.m, &low.parts, &aside.wanted).unwrap_or_else(|e| failed(e));
+            let many = low.parts.objects.len();
+            for from in objects(&own, many) {
+                let name = from.display().to_string();
+                let to = beside(&image, &name[own.display().to_string().len()..]);
+                if std::fs::hard_link(&from, &to).is_err()
+                    && let Err(e) = std::fs::copy(&from, &to)
+                {
+                    failed(format!("{}: {e}", to.display()));
+                }
+            }
+            low.globals = globals.clone();
+            let object = image.file_name().unwrap().to_string_lossy().into_owned();
+            stays = Some((image.clone(), object.clone(), places.clone()));
+            before = Some(ms(start) - lowered);
+            keep(&mut state, &mut Some(Stays { image, id, aside, object, places }));
+            drop(lock);
+        } else {
+            syms.0.append(&mut syms.1);
+            syms.0.sort_unstable();
+            before = Some(ms(start) - lowered);
+        }
+        (state.low.as_mut().unwrap().finish_ready(), vec![], syms, assembly)
+    } else {
+        low.complete(&mut seen);
+        let assembly = low.assembly(|s| seen.get(s.idx()) == Some(&true));
+        // What objects of earlier builds have is written again.
+        (low.parts.places, low.parts.objects) = Default::default();
+        let (m, done) = low.finish(&seen);
+        ready = done.iter().zip(&m.syms).filter(|(d, s)| d.is_some() && s.def.is_function()).count();
+        let all = (0..m.syms.len() as u32).collect();
+        (m, done, (all, vec![]), assembly)
+    };
+    let low = state.low.as_mut().unwrap();
+    let names = low.names(syms.0.iter().chain(&syms.1).copied().filter(|&k| m.syms[k as usize].def.is_function()));
+    let code = std::mem::take(&mut low.parts);
+    let is_new = std::mem::take(&mut low.globals) != globals || !kept || before.is_none();
     let exports = if is_shared { std::mem::take(&mut low.exports) } else { vec![] };
-    let mut links: Vec<String> = low.c.r.s.crates.iter().flat_map(|c| c.links.clone()).collect();
+    let mut links: Vec<String> = low.c.r.s.crates.iter().enumerate().filter(|c| !low.is_gone(c.0 as u32)).flat_map(|c| c.1.links.clone()).collect();
     // A crate's own come before those of the crates that it uses.
     let mut seen = std::collections::HashSet::new();
     links.retain(|l| seen.insert(l.clone()));
     links.reverse();
-    let read = if strict { what_was_read(&state.library, unsafe { &*state.session }) } else { String::new() };
+    let mut read = if strict { what_was_read(&state.library, unsafe { &*state.session }) } else { String::new() };
+    if stays.is_some() {
+        state.library.hashes().filter(|h| low.lent.contains(&(h.1 as u32))).for_each(|h| read += &format!("lent {}\n", h.0));
+        read += "keeps\n";
+    }
     // The process ends soon, and gives everything back at once.
     let (low, session) = (&raw mut *low, state.session);
     std::mem::forget(state);
-    let lowered = ms(start);
+    let lowered = ms(start) - before.unwrap_or(0.0);
     if strict && !problems.is_empty() {
         // An unknown type is what an earlier error left behind, also in the functions of the standard library.
         let library = records.join("").display().to_string();
@@ -559,26 +665,26 @@ fn run() {
     if strict && check {
         std::process::exit(0);
     }
-    let functions = m.syms.iter().filter(|s| s.def.is_function()).count();
-    let (mut done, mut code, mut assembly, mut names, mut for_linker) = (done, code, assembly, names, (exports, links));
-    let ready = done.iter().flatten().count();
-    if functions - ready.min(functions) > ftl_lower::MANY || std::env::var_os("FTL_PACK").is_some() {
+    let functions = syms.0.iter().chain(&syms.1).filter(|&&k| m.syms[k as usize].def.is_function()).count();
+    let mut rest = (done, syms, code, (assembly, globals), names, (exports, links));
+    if before.is_none() && (functions - ready.min(functions) > ftl_lower::MANY || std::env::var_os("FTL_PACK").is_some()) {
         // What needs the most goes first, so that there is room for the copies.
         // SAFETY: nothing uses the session or what was made with it any more.
         unsafe {
             (*low).give_back();
             (*session).text = String::new();
         }
-        // SAFETY: of what was made since the mark, only these six are used from here on, and the
+        // SAFETY: of what was made since the mark, only the module and `rest` are used from here on, and the
         // copies have all of their parts. The names that a build is known by are older.
-        (m, done, code, assembly, names, for_linker) = unsafe {
+        (m, rest) = unsafe {
             mark.release(|| {
-                let new = (m.clone(), done.clone(), code.clone(), assembly.clone(), names.clone(), for_linker.clone());
-                std::mem::forget((m, done, code, assembly, names, for_linker, problems));
+                let new = (m.clone(), rest.clone());
+                std::mem::forget((m, rest, problems));
                 new
             })
         };
     }
+    let (done, syms, mut code, (assembly, globals), names, (exports, links)) = rest;
     if std::env::var_os("FTL_VERIFY").is_some() {
         for s in &m.syms {
             let r = match &s.def {
@@ -604,24 +710,43 @@ fn run() {
         }
     };
     dump(&m, "FTL_DUMP");
-    if std::env::var_os("FTL_NOOPT").is_none() {
+    if before.is_none() && std::env::var_os("FTL_NOOPT").is_none() {
         ftl_opt::optimize_rest(&mut m, if full { ftl_opt::Level::Full } else { ftl_opt::Level::Quick }, &done);
     }
     dump(&m, "FTL_DUMP_OPT");
     let optimized = ms(start);
-    let file = std::fs::File::create(output).map_err(|e| e.to_string());
-    if let Err(e) = file.and_then(|f| ftl_x64::write_program(&m, &code, &names, f)) {
-        eprintln!("error: {}: {e}", output.display());
-        std::process::exit(1);
+    let optimizing = before.unwrap_or(optimized - lowered);
+    let write = |to: &Path, wanted: &ftl_x64::Wanted| {
+        let file = std::fs::File::create(to).map_err(|e| e.to_string());
+        file.and_then(|f| ftl_x64::write_program(&m, wanted, &names, f)).unwrap_or_else(|e| failed(format!("{}: {e}", to.display())));
+    };
+    let assembled = |text: &str, to: PathBuf| {
+        assemble(text, &to).unwrap_or_else(|e| failed(e));
+        println!("object {}", to.display());
+    };
+    let base = stays.as_ref().map_or(&own, |s| &s.0);
+    if let Some((image, name, places)) = &stays {
+        let at = format!(".{}", code.objects.len());
+        write(&beside(image, &(at.clone() + ".o")), &ftl_x64::Wanted { parts: &code, syms: &syms.0, name: Some(name) });
+        if !assembly.is_empty() {
+            assemble(&assembly, &beside(image, &(at + ".asm.o"))).unwrap_or_else(|e| failed(e));
+        }
+        code.places.resize(m.syms.len(), Default::default());
+        places.iter().for_each(|&(k, p)| code.places[k as usize] = p);
+        code.objects.push(name.clone());
+    } else if !assembly.is_empty() {
+        assembled(&assembly, output.with_extension("asm.o"));
     }
-    if !assembly.is_empty()
-        && let Err(e) = add_assembly(output, &assembly)
-    {
-        eprintln!("error: {e}");
-        let _ = std::fs::remove_file(output);
-        std::process::exit(1);
+    write(output, &ftl_x64::Wanted { parts: &code, syms: if stays.is_some() { &syms.1 } else { &syms.0 }, name: None });
+    objects(base, code.objects.len()).iter().for_each(|o| println!("object {}", o.display()));
+    if !globals.is_empty() {
+        let kept_one = beside(base, ".global.o");
+        match (stays.is_some(), is_new) {
+            (false, true) => assembled(&globals, output.with_extension("global.o")),
+            (true, _) => assembled(&globals, kept_one),
+            (false, false) => println!("object {}", kept_one.display()),
+        }
     }
-    let (exports, links) = for_linker;
     exports.iter().for_each(|e| println!("export {e}"));
     links.iter().for_each(|l| println!("link {l}"));
     if kept {
@@ -632,7 +757,7 @@ fn run() {
         loaded - mapped,
         resolved - loaded,
         lowered - resolved,
-        optimized - lowered,
+        optimizing,
         ms(start) - optimized
     );
     std::mem::forget((m, code));
@@ -665,19 +790,16 @@ fn without_comments(text: &str) -> std::borrow::Cow<'_, str> {
     text.lines().map(line).collect::<String>().into()
 }
 
-/// Lets the system's assembler translate what `asm!` needs it for, and puts that into the object.
-fn add_assembly(object: &Path, text: &str) -> Result<(), String> {
+/// Lets the system's assembler translate what `asm!` needs it for.
+fn assemble(text: &str, object: &Path) -> Result<(), String> {
     let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-    let [source, other, whole] = ["asm.s", "asm.o", "whole.o"].map(|e| object.with_extension(e));
+    let source = object.with_extension("s");
     std::fs::write(&source, &*without_comments(text)).map_err(|e| format!("{}: {e}", source.display()))?;
-    let run = |args: &[&std::ffi::OsStr]| {
-        let r = std::process::Command::new(&cc).args(args).output().map_err(|e| format!("{} cannot be started: {e}", cc.display()))?;
-        if r.status.success() { Ok(()) } else { Err(format!("the assembler refuses the code of an `asm!`:\n{}", String::from_utf8_lossy(&r.stderr))) }
-    };
-    run(&["-c".as_ref(), "-o".as_ref(), other.as_os_str(), source.as_os_str()])?;
-    run(&["-r".as_ref(), "-nostdlib".as_ref(), "-o".as_ref(), whole.as_os_str(), object.as_os_str(), other.as_os_str()])?;
-    std::fs::rename(&whole, object).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&other);
+    let r = std::process::Command::new(&cc).arg("-c").arg("-o").arg(object).arg(&source).output();
+    let r = r.map_err(|e| format!("{} cannot be started: {e}", cc.display()))?;
+    if !r.status.success() {
+        return Err(format!("the assembler refuses the code of an `asm!`:\n{}", String::from_utf8_lossy(&r.stderr)));
+    }
     if std::env::var_os("FTL_ASM").is_none() {
         let _ = std::fs::remove_file(&source);
     }

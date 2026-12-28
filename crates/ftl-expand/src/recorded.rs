@@ -82,6 +82,12 @@ fn record(p: &Path) -> Record {
     r
 }
 
+/// Whether the crate with this hash or name has overflow checks.
+pub fn is_checked(records: &Path, krate: &str) -> bool {
+    let files = std::fs::read_dir(records).into_iter().flatten().flatten().map(|e| e.path());
+    files.filter(|p| p.to_string_lossy().ends_with(&format!("{krate}.args"))).any(|p| record(&p).unit.overflow_checks)
+}
+
 /// The recorded crates, dependencies first.
 fn read(dir: &Path) -> Vec<Record> {
     let files = std::fs::read_dir(dir).into_iter().flatten().map(|e| e.unwrap().path());
@@ -109,11 +115,14 @@ pub struct Library {
     pub target: Vec<(String, Option<String>)>,
     /// What most programs do not need: `test` and what it uses.
     rest: Vec<Record>,
+    /// The number of all crates of the standard library that are there.
+    pub own: Vec<usize>,
 }
 
 impl Library {
     /// `library` has the records of a build of the standard library.
-    pub fn load(session: &mut Session, library: &Path) -> Library {
+    pub fn load(session: &mut Session, library: &Path, checked: bool) -> Library {
+        session.checked = checked;
         let target: Vec<_> = TARGET.lines().map(cfg).collect();
         let std = read(library);
         // Only what `std` and `proc_macro` need.
@@ -127,13 +136,14 @@ impl Library {
         }
         let (std, mut rest): (Vec<Record>, Vec<Record>) = std.into_iter().partition(|r| needed.contains(&r.hash));
         rest.retain(|r| ["test", "getopts"].contains(&r.unit.name.as_str()));
-        let mut l = Library { crates: vec![], ids: HashMap::new(), given: vec![], target, rest };
+        let mut l = Library { crates: vec![], ids: HashMap::new(), given: vec![], target, rest, own: vec![] };
         for r in std {
             // For macros that its dependencies pass on.
             let lib = |n: &str| Some((n.to_string(), session.crates.iter().position(|c| c.unit.name == n)?));
             let more = ["core", "alloc"].into_iter().filter_map(lib).collect();
             l.add(session, r, more);
         }
+        l.own = (0..session.crates.len()).collect();
         l.given = ["std", "core", "alloc", "proc_macro"].map(|n| (n.to_string(), session.crates.iter().position(|c| c.unit.name == n).unwrap())).to_vec();
         l
     }
@@ -161,6 +171,7 @@ impl Library {
     pub fn test(&mut self, session: &mut Session) -> Option<usize> {
         for r in std::mem::take(&mut self.rest) {
             let more = self.given.clone();
+            self.own.push(session.crates.len());
             self.add(session, r, more);
         }
         session.crates.iter().rposition(|c| c.unit.name == "test" && c.unit.env.iter().any(|e| e.0 == "CARGO_MANIFEST_DIR" && e.1.ends_with("library/test")))
@@ -189,12 +200,18 @@ impl Library {
         }
         l
     }
-    /// Loads the crates of a build that are wanted.
-    pub fn build(&mut self, session: &mut Session, records: &Path, wanted: impl Fn(&Record) -> bool) {
-        for r in read(records).into_iter().filter(|r| wanted(r)) {
-            let more = self.given_to(session, &r.unit.root, r.unit.cfg.iter().any(|c| c.0 == "test"));
-            self.add(session, r, more);
+    /// Loads the crates of a build that are wanted, and gives the numbers of all of them.
+    pub fn build(&mut self, session: &mut Session, records: &Path, wanted: impl Fn(&Record) -> bool) -> Vec<usize> {
+        let mut all = vec![];
+        for r in read(records) {
+            let hash = r.hash.clone();
+            if wanted(&r) || !self.ids.contains_key(&hash) {
+                let more = self.given_to(session, &r.unit.root, r.unit.cfg.iter().any(|c| c.0 == "test"));
+                self.add(session, r, more);
+            }
+            all.push(self.ids[&hash]);
         }
+        all
     }
     /// Loads a program that is one file.
     pub fn file(&mut self, session: &mut Session, name: &str, root: &Path) -> usize {
@@ -202,7 +219,8 @@ impl Library {
         let cfg = cfg.iter().filter(|c| c.0.starts_with("target") || c.0 == "unix" || c.0 == "panic").cloned().collect();
         let deps = self.given_to(session, root, false);
         let edition = std::env::var("FTL_EDITION").ok().and_then(|e| e.parse().ok()).unwrap_or(2024);
-        session.load(Unit { name: name.into(), root: root.into(), edition, cfg, deps, ..Unit::default() })
+        let overflow_checks = session.checked;
+        session.load(Unit { name: name.into(), root: root.into(), edition, cfg, deps, overflow_checks, ..Unit::default() })
     }
 }
 
@@ -217,7 +235,7 @@ fn asks_for_test(at: &Path) -> bool {
 pub fn load(library: &Path, records: &Path) -> Recorded {
     let start = Instant::now();
     let mut session = Session::default();
-    let mut l = Library::load(&mut session, library);
+    let mut l = Library::load(&mut session, library, false);
     let (first, number) = (start.elapsed(), l.crates.len());
     l.build(&mut session, records, |_| true);
     Recorded { session, crates: l.crates, time: start.elapsed(), library: first, number }

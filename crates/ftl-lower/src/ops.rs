@@ -7,6 +7,7 @@ use ftl_types::ty::*;
 
 use crate::Low;
 use crate::body::{F, Place, Val};
+use crate::inplace::flag;
 use crate::known::{extend, mask};
 use crate::{Abi, Item, Tag};
 
@@ -41,7 +42,9 @@ impl F<'_, '_> {
     /// Whether arithmetic of the crate that is being compiled is checked.
     fn checks(&self, t: Ty) -> bool {
         let r = &self.l.c.r;
-        r.s.crates[r.defs[self.tree.owner as usize].krate as usize].unit.overflow_checks && matches!(self.kind(t), Kind::Prim(_)) && !self.is_float(t)
+        let owner = self.tree.owner;
+        let on = r.s.crates[r.defs[owner as usize].krate as usize].unit.overflow_checks || r.s.checked && self.l.flags(owner) & flag::CHECKED != 0;
+        on && matches!(self.kind(t), Kind::Prim(_)) && !self.is_float(t)
     }
     /// An operator in the source, which may have to notice that the result does not fit.
     pub fn arithmetic(&mut self, op: K, x: Val, y: Val, t: Ty, u: Ty) -> Val {
@@ -1179,7 +1182,8 @@ fn int_op(op: K, signed: bool) -> Bin {
 impl Low<'_> {
     /// The function that a pointer to `d` points to.
     pub fn pointer_sym(&mut self, d: u32, args: List) -> Option<ftl_ir::Sym> {
-        let d = self.defined(d).unwrap_or(d);
+        // Two that are both tracked tell apart where they are declared.
+        let d = self.defined(d).filter(|&f| !(self.is_tracked(d) && self.is_tracked(f))).unwrap_or(d);
         let (p, r) = (self.params(d, args), self.result(d, args));
         if self.takes_list(d) {
             return match self.target(d, args) {

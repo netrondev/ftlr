@@ -1,7 +1,7 @@
 //! Vector intrinsics on whole registers: a few instructions of SSE2, which every processor has,
 //! for each 16 bytes. What is not here goes lane by lane through memory (see `simd`).
 
-use ftl_ir::{Bin, Cmp, Conv, Def, Op, Ty as I, Value as V, VecOp};
+use ftl_ir::{Bin, Cmp, Conv, Op, Ty as I, Value as V, VecOp};
 use ftl_syntax::Kind as K;
 use ftl_types::ty::*;
 
@@ -365,7 +365,7 @@ impl F<'_, '_> {
         loop {
             if let Op::SymAddr(s) = self.f.inst(p).op {
                 self.l.make(s);
-                let Def::Data(d) = &self.l.m.syms[s.idx()].def else { return None };
+                let d = self.l.data(s)?;
                 let b = d.bytes.get(at as usize..at as usize + 4)?;
                 return Some(u32::from_le_bytes(b.try_into().unwrap()) as u64);
             }

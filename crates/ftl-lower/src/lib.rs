@@ -23,7 +23,7 @@ mod x86;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
-use ftl_ir::{Callee, Data, DataReloc, Def, Function, Linkage, Module, Op, Sym};
+use ftl_ir::{Callee, Data, DataReloc, Def, Function, Linkage, Module, Op, Packed, Sym};
 use ftl_resolve::Map;
 use ftl_syntax::Kind as K;
 use ftl_types::infer::{Need, Tri};
@@ -140,19 +140,31 @@ pub struct Low<'a> {
     flags: std::cell::RefCell<Vec<u16>>,
     /// The first crate that is not the library, once that is prepared.
     own: Option<u32>,
-    /// Crates that others take the place of, see `go_on_without`.
-    gone: std::ops::Range<u32>,
+    /// Crates of earlier builds that are not part of this one, by number, see `go_on_without`.
+    gone: Vec<bool>,
+    /// Crates with functions or statics that others have found by their names.
+    pub lent: std::collections::HashSet<u32>,
+    /// Whether everything stays for the next build, in which some crates may be other ones.
+    pub stays: bool,
+    /// Whether `__rdl_alloc` and so on are at the moment those of a program.
+    has_allocator: bool,
     /// `1` while a constant is evaluated.
     pub in_const: Sym,
     /// What could not be made, and how often.
     pub problems: BTreeMap<String, usize>,
     /// Around the item being made, for messages.
     pub making: Vec<Item>,
-    /// Functions that are optimized already, with their sizes, by symbol. What the module has are
-    /// the ones to evaluate constants with.
-    pub ready: Vec<Option<(Function, u32)>>,
-    /// Their machine code.
-    pub code: Vec<Option<ftl_x64::Code>>,
+    /// What is ready from an earlier time.
+    stayed: Stayed,
+    /// The machine code of functions that are optimized, and the objects of earlier builds.
+    pub parts: ftl_x64::Parts,
+    /// What `program` started with, and what it made, by symbol.
+    starts: Vec<Sym>,
+    made: Vec<u32>,
+    /// Statics with `#[used]`.
+    needed: Vec<u32>,
+    /// What was in `global_asm!` of the program.
+    pub globals: String,
     /// Whether a panic goes through the functions that called, and does not stop the program.
     pub unwinds: bool,
     /// The names that code in other languages can use.
@@ -163,6 +175,66 @@ pub struct Low<'a> {
     verifies: bool,
     /// How many definitions `find_exported` has seen.
     searched: u32,
+}
+
+/// What the image that this run started from has, by symbol: it is optimized, and so is all that it refers to.
+/// These are few and dense tables, as a build after a small change has no time to look at each function.
+#[derive(Default)]
+struct Stayed {
+    /// Where in `refs` that begins which the symbol refers to, and how much it is. `u32::MAX` for others.
+    spans: Vec<(u32, u32)>,
+    refs: Vec<Sym>,
+    /// What the objects refer to that each build writes again, see `ftl_x64::is_apart`.
+    apart: Vec<Sym>,
+    /// Assembly that there are objects of.
+    asm: std::collections::HashSet<Sym>,
+    /// The sizes of functions.
+    sizes: Vec<Option<u32>>,
+    /// Some functions as they were before, to evaluate constants with.
+    raw: Map<u32, Box<Packed>>,
+    /// Constants by what they are.
+    equal: std::collections::HashMap<u128, Sym>,
+}
+
+impl Stayed {
+    fn has(&self, s: Sym) -> bool {
+        self.spans.get(s.idx()).is_some_and(|p| p.0 != u32::MAX)
+    }
+    fn refs(&self, s: Sym) -> &[Sym] {
+        let (from, n) = self.spans[s.idx()];
+        &self.refs[from as usize..][..n as usize]
+    }
+    fn add(&mut self, s: Sym, size: Option<u32>, refs: impl Iterator<Item = Sym>) {
+        let n = self.spans.len().max(s.idx() + 1);
+        self.spans.resize(n, (u32::MAX, 0));
+        self.sizes.resize(n, None);
+        let from = self.refs.len();
+        self.refs.extend(refs);
+        self.spans[s.idx()] = (from as u32, (self.refs.len() - from) as u32);
+        self.sizes[s.idx()] = size;
+    }
+    fn leave(&mut self, s: Sym) {
+        if self.has(s) {
+            (self.spans[s.idx()], self.sizes[s.idx()]) = ((u32::MAX, 0), None);
+        }
+    }
+}
+
+/// What `make_ready` leaves for `stay`.
+#[derive(Default)]
+pub struct Aside {
+    /// The symbols of the program that were not there before.
+    new: Vec<usize>,
+    /// The sizes of the functions, by symbol.
+    sizes: Vec<Option<u32>>,
+    /// What the program needs and no object of an earlier build has, but for the symbols in `apart`.
+    pub wanted: Vec<u32>,
+    /// See `ftl_x64::is_apart`.
+    pub apart: Vec<u32>,
+    /// Assembly that no object has.
+    pub asm: std::collections::HashSet<Sym>,
+    /// How many functions were optimized before.
+    pub ready: usize,
 }
 
 /// With more functions than this, the memory of all that came before is given back to the system
@@ -211,7 +283,10 @@ impl<'a> Low<'a> {
             in_naked: None,
             flags: Default::default(),
             own: None,
-            gone: 0..0,
+            gone: vec![],
+            lent: Default::default(),
+            stays: false,
+            has_allocator: false,
             exports: vec![],
             in_const,
             unwinds: true,
@@ -219,17 +294,22 @@ impl<'a> Low<'a> {
             verifies: std::env::var_os("FTL_VERIFY").is_some(),
             problems: BTreeMap::new(),
             making: vec![],
-            ready: vec![],
-            code: vec![],
+            stayed: Stayed::default(),
+            parts: Default::default(),
+            starts: vec![],
+            made: vec![],
+            needed: vec![],
+            globals: String::new(),
             searched: 1,
         };
         l.start();
         l
     }
-    /// Makes room for more, before an image is made.
-    pub fn reserve(&mut self) {
-        self.c.reserve();
-        let n = 8 * self.items.len();
+    /// Makes room for more before an image is made: as many `times` as there are items, and one `part`th of
+    /// all else.
+    pub fn reserve(&mut self, times: usize, part: usize) {
+        self.c.reserve(part);
+        let n = if part > 1 { self.items.len() / part } else { times * self.items.len() };
         self.items.reserve(n);
         self.room_for_items(self.items.len() + n);
         self.m.syms.reserve(n);
@@ -315,9 +395,6 @@ impl<'a> Low<'a> {
     }
     /// Functions and statics with a fixed name. To forget those of a crate, keep what this gave
     /// before the crate came and set it again.
-    pub fn exported(&mut self) -> &mut std::collections::HashMap<String, u32> {
-        &mut self.exported
-    }
     fn fixed_name(&self, d: u32) -> Option<String> {
         self.attribute(d, "export_name").filter(|n| !n.is_empty()).or_else(|| {
             (self.attribute(d, "no_mangle").is_some() || self.attribute(d, "rustc_std_internal_symbol").is_some()).then(|| self.name_of(d).to_string())
@@ -332,6 +409,9 @@ impl<'a> Low<'a> {
             let def = self.c.r.defs[d as usize];
             if def.attrs == 0 || !matches!(def.kind, K::Fn | K::Static) || !self.has_body(d) {
                 continue;
+            }
+            if def.kind == K::Static && self.attribute(d, "used").is_some() {
+                self.needed.push(d);
             }
             if let Some(n) = self.fixed_name(d) {
                 self.exported.insert(n, d);
@@ -806,7 +886,9 @@ impl<'a> Low<'a> {
             Item::Fn(d, l) if self.is_naked(d) => return self.naked(d, l),
             Item::Fn(d, l) if self.is_foreign(d) => {
                 let name = self.attribute(d, "link_name").filter(|n| !n.is_empty()).unwrap_or_else(|| self.name_of(d).to_string());
-                match self.definition(&name) {
+                match self.definition(&name, d) {
+                    // As a pointer it tells where it is declared, not where it is defined.
+                    Some(f) if self.is_tracked(d) && self.is_tracked(f) => i,
                     Some(f) => return self.sym(Item::Fn(f, EMPTY)),
                     None => {
                         let s = self.sym(Item::Foreign(name));
@@ -818,8 +900,11 @@ impl<'a> Low<'a> {
             Item::Static(d) if !self.has_body(d) => {
                 let name = self.attribute(d, "link_name").filter(|n| !n.is_empty()).unwrap_or_else(|| self.name_of(d).to_string());
                 self.find_exported();
-                match self.exported.get(&name) {
-                    Some(&f) => return self.sym(Item::Static(f)),
+                match self.exported.get(&name).copied() {
+                    Some(f) => {
+                        self.lend(d, f);
+                        return self.sym(Item::Static(f));
+                    }
                     None => {
                         let weak = self.attribute(d, "linkage").is_some();
                         let s = self.sym(Item::Foreign(name));
@@ -866,21 +951,22 @@ impl<'a> Low<'a> {
         self.items.push(i);
         s
     }
-    /// The names of all functions with the modules that they are in.
-    pub fn names(&mut self) -> ftl_x64::Names {
-        let (mut all, mut of) = (vec![], vec![u32::MAX; self.items.len()]);
+    /// The names of these functions with the modules that they are in. Those from earlier builds have them.
+    pub fn names(&mut self, wanted: impl Iterator<Item = u32>) -> ftl_x64::Names {
+        let (mut all, mut of) = (vec![], std::collections::HashMap::new());
         let mut known: std::collections::HashMap<(u32, &str), u32> = Default::default();
-        for (k, o) in of.iter_mut().enumerate() {
-            let (d, more) = match self.items[k] {
+        for k in wanted.filter(|&k| !self.stayed.has(Sym(k))) {
+            let (d, more) = match self.items[k as usize] {
                 Item::Fn(d, _) | Item::Tracked(d, _) | Item::ForC(d, _) => (d, ""),
                 Item::Closure(t) if let Kind::Closure(n, _) = self.c.t.kind(t) => (self.c.closures[n as usize].owner, "::{{closure}}"),
                 Item::Drop(t) if let Kind::Adt(d, _) = self.c.t.kind(t) => (d, "::{{drop}}"),
                 _ => continue,
             };
-            *o = *known.entry((d, more)).or_insert_with(|| {
+            let name = *known.entry((d, more)).or_insert_with(|| {
                 all.push(self.c.path_name(d) + more);
                 all.len() as u32 - 1
             });
+            of.insert(k, name);
         }
         ftl_x64::Names { all, of }
     }
@@ -890,10 +976,17 @@ impl<'a> Low<'a> {
             return None;
         }
         let name = self.attribute(d, "link_name").filter(|n| !n.is_empty()).unwrap_or_else(|| self.name_of(d).to_string());
-        self.definition(&name)
+        self.definition(&name, d)
     }
-    /// The function that a fixed name stands for.
-    fn definition(&mut self, name: &str) -> Option<u32> {
+    /// Notes that `d`, a declaration, stands for `f`.
+    fn lend(&mut self, d: u32, f: u32) {
+        let of = |d: u32| self.c.r.defs[d as usize].krate;
+        if of(d) != of(f) && self.own.is_some_and(|own| of(f) >= own) {
+            self.lent.insert(of(f));
+        }
+    }
+    /// The function that a fixed name stands for, which `d` declares.
+    fn definition(&mut self, name: &str, d: u32) -> Option<u32> {
         self.find_exported();
         let inner = match name {
             "__rust_alloc" => "__rdl_alloc",
@@ -904,7 +997,13 @@ impl<'a> Low<'a> {
             _ => name,
         };
         let own = inner.replace("__rdl_", "__rg_");
-        self.exported.get(&own).or_else(|| self.exported.get(inner)).copied()
+        if self.stays && ALLOCATOR.iter().any(|n| inner.strip_prefix("__rdl_") == Some(n)) {
+            // The next build may have another one, so all go through that of the library, see `program`.
+            return self.exported.get(inner).copied();
+        }
+        let f = self.exported.get(&own).or_else(|| self.exported.get(inner)).copied()?;
+        self.lend(d, f);
+        Some(f)
     }
 
     /// Whether what is made now is itself found out here, and not when the program runs.
@@ -964,17 +1063,34 @@ impl<'a> Low<'a> {
         let mut all: VecDeque<Sym> = main.map(|m| self.sym(Item::Main(m))).into_iter().collect();
         // What the library has already refers to its own allocator, which then becomes that of the program.
         let none = self.c.t.list(&[]);
+        let had = std::mem::take(&mut self.has_allocator);
         for n in ALLOCATOR {
-            if let (Some(&own), Some(&d)) = (self.exported.get(&format!("__rg_{n}")), self.exported.get(&format!("__rdl_{n}"))) {
-                let s = self.sym(Item::Fn(d, none));
-                if let Some(r) = self.ready.get_mut(s.idx()) {
-                    std::mem::forget(r.take());
-                }
-                if let Some(c) = self.code.get_mut(s.idx()) {
+            let own = self.exported.get(&format!("__rg_{n}")).copied();
+            let Some(&d) = self.exported.get(&format!("__rdl_{n}")) else { continue };
+            let s = self.sym(Item::Fn(d, none));
+            if self.stays && self.m.syms[s.idx()].section.is_none() {
+                // The next build may have another one, so it is written again each time.
+                self.m.syms[s.idx()].section = Some(".text".into());
+            }
+            if had || own.is_some() {
+                self.stayed.leave(s);
+                if let Some(c) = self.parts.code.get_mut(s.idx()) {
                     std::mem::forget(c.take());
                 }
-                let f = self.function(&Item::Fn(own, none));
-                std::mem::forget(std::mem::replace(&mut self.m.syms[s.idx()].def, Def::Func(Box::new(f))));
+                let def = match own {
+                    Some(own) => {
+                        self.has_allocator = true;
+                        let mut f = self.function(&Item::Fn(own, none));
+                        if self.stays {
+                            f.inline = ftl_ir::Inline::Never;
+                        }
+                        Def::Func(Box::new(f))
+                    }
+                    None => Def::None,
+                };
+                std::mem::forget(std::mem::replace(&mut self.m.syms[s.idx()].def, def));
+                // Those that call it are ready, and nobody looks at what they refer to.
+                all.push_back(s);
             }
         }
         // It has the rules of C.
@@ -985,12 +1101,13 @@ impl<'a> Low<'a> {
             all.push_back(s);
         }
         all.extend(self.give_names());
+        self.starts = all.iter().copied().collect();
         self.reach(all)
     }
     /// What code in other languages can use by its name, and the statics with `#[used]`.
     fn give_names(&mut self) -> Vec<Sym> {
         let Some(own) = self.own else { return vec![] };
-        let is_own = |l: &Self, d: u32| l.c.r.defs[d as usize].krate >= own && !l.gone.contains(&l.c.r.defs[d as usize].krate);
+        let is_own = |l: &Self, d: u32| l.c.r.defs[d as usize].krate >= own && !l.is_gone(l.c.r.defs[d as usize].krate);
         let mut named: Vec<(String, u32)> = self.exported.iter().filter(|e| is_own(self, *e.1)).map(|e| (e.0.clone(), *e.1)).collect();
         named.sort();
         let mut all = vec![];
@@ -1007,9 +1124,8 @@ impl<'a> Low<'a> {
             }
             all.push(s);
         }
-        for d in self.c.r.roots[own as usize]..self.c.r.defs.len() as u32 {
-            let def = self.c.r.defs[d as usize];
-            if def.kind == K::Static && def.attrs != 0 && is_own(self, d) && self.has_body(d) && self.attribute(d, "used").is_some() {
+        for d in self.needed.clone() {
+            if is_own(self, d) {
                 all.push(self.sym(Item::Static(d)));
             }
         }
@@ -1066,10 +1182,11 @@ impl<'a> Low<'a> {
             if std::mem::replace(&mut seen[s.idx()], true) {
                 continue;
             }
-            if let Some(Some((f, _))) = self.ready.get(s.idx()) {
-                refers_to(f, |s| work.push_back(Some(s)));
+            if self.stayed.has(s) {
+                // With all that it refers to.
                 continue;
             }
+            self.made.push(s.0);
             work.extend(self.assemble(s).into_iter().map(Some));
             made += 1;
             if progress && made % 100_000 == 0 {
@@ -1125,6 +1242,9 @@ impl<'a> Low<'a> {
                 Def::None | Def::Same(_) => {}
             }
         }
+        if let Some(h) = helper {
+            h.end();
+        }
         seen.resize(self.m.syms.len(), false);
         seen
     }
@@ -1144,90 +1264,236 @@ impl<'a> Low<'a> {
     /// The module with only these symbols, and the sizes of the functions that are optimized.
     pub fn finish(&mut self, seen: &[bool]) -> (Module, Vec<Option<u32>>) {
         let mut m = std::mem::take(&mut self.m);
-        if !self.unwinds {
-            // The library may be there already, made for panics that unwind.
-            m.syms.iter_mut().filter(|s| s.name == "_Unwind_RaiseException").for_each(|s| s.name = "abort".into());
-        }
-        self.merge_constants(&mut m, seen);
-        let mut done = vec![None; m.syms.len()];
+        self.end_panics(&mut m);
+        let all: Vec<usize> = (0..m.syms.len()).filter(|&k| seen[k]).collect();
+        self.merge_constants(&mut m, &all, &mut Default::default());
         for (k, s) in m.syms.iter_mut().enumerate() {
             // What only constants needed goes.
             if !seen[k] {
                 // Not dropped, as most of it is in the library image.
                 std::mem::forget(std::mem::replace(&mut s.def, Def::None));
                 s.linkage = Linkage::Import;
-            } else if let Some((f, size)) = self.ready.get_mut(k).and_then(Option::take) {
-                std::mem::forget(std::mem::replace(&mut s.def, Def::Func(Box::new(f))));
-                done[k] = Some(size);
             }
         }
-        (m, done)
+        (m, std::mem::take(&mut self.stayed.sizes))
     }
-    /// Equal constants become one, as `RawWaker`s are compared by the address of their table.
-    fn merge_constants(&self, m: &mut Module, seen: &[bool]) {
-        let mut open: Vec<usize> = (0..m.syms.len())
-            .filter(|&k| seen[k] && matches!(self.items[k], Item::Const(..) | Item::Anon(..) | Item::Promoted(..) | Item::Bytes(_) | Item::Anonymous(_)))
+    /// Without panics that unwind, one ends the program.
+    fn end_panics(&mut self, m: &mut Module) {
+        if !self.unwinds {
+            // The library may be there already, made for panics that unwind.
+            if let Ok(s) = self.find_item(&Item::Foreign("_Unwind_RaiseException".into())) {
+                m.syms[s.idx()].name = "abort".into();
+            }
+        }
+    }
+    /// Equal constants become one, as `RawWaker`s are compared by the address of their table. These are the
+    /// ones to look at, and `first` has others by what they are.
+    fn merge_constants(&self, m: &mut Module, all: &[usize], first: &mut std::collections::HashMap<u128, Sym>) {
+        let mut open: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&k| matches!(self.items[k], Item::Const(..) | Item::Anon(..) | Item::Promoted(..) | Item::Bytes(_) | Item::Anonymous(_)))
             .filter(|&k| matches!(&m.syms[k].def, Def::Data(d) if !d.writable && !d.tls && !d.bytes.is_empty()) && m.syms[k].linkage == Linkage::Local)
             .collect();
         // Those that refer to others are the same once these are.
         loop {
-            let mut first: std::collections::HashMap<_, usize, std::hash::BuildHasherDefault<ftl_resolve::Fx>> = Default::default();
             let mut same = vec![];
             for &k in &open {
                 let Def::Data(d) = &m.syms[k].def else { unreachable!() };
-                let relocs: Vec<_> = d.relocs.iter().map(|r| (r.at, m.real(r.sym), r.addend)).collect();
-                match first.entry((&d.bytes, d.align, relocs)) {
-                    std::collections::hash_map::Entry::Occupied(e) => same.push((k, *e.get())),
-                    std::collections::hash_map::Entry::Vacant(e) => _ = e.insert(k),
+                let to = *first.entry(d.key(|s| m.real(s))).or_insert(Sym(k as u32));
+                if to.idx() != k {
+                    same.push((k, to));
                 }
             }
             if same.is_empty() {
                 return;
             }
             for (k, to) in same {
-                std::mem::forget(std::mem::replace(&mut m.syms[k].def, Def::Same(Sym(to as u32))));
+                std::mem::forget(std::mem::replace(&mut m.syms[k].def, Def::Same(to)));
             }
             open.retain(|&k| !matches!(m.syms[k].def, Def::Same(_)));
         }
     }
-    /// Makes a program that is to be kept: all of it stays as it is, as for the library.
-    pub fn program_to_keep(&mut self, main: u32) {
-        self.own = None;
-        self.program(Some(main));
+    /// Adds what is there from earlier builds to the symbols that `program` has seen.
+    pub fn complete(&self, seen: &mut [bool]) {
+        let mut work: Vec<Sym> = (0..seen.len()).filter(|&k| seen[k]).map(|k| Sym(k as u32)).collect();
+        while let Some(s) = work.pop() {
+            if self.stayed.has(s) {
+                work.extend(self.stayed.refs(s).iter().filter(|s| !std::mem::replace(&mut seen[s.idx()], true)));
+            }
+        }
     }
-    /// After `prepare`, for a build in which others take the place of the crates `gone`. Those of the program
-    /// begin with `first`.
-    pub fn go_on_without(&mut self, first: u32, gone: std::ops::Range<u32>) {
-        (self.own, self.gone) = (Some(first), gone);
+    /// Optimizes what a program needs and makes its code, so that all of it can stay for the builds to come.
+    /// `finish_ready` goes on from there, and `stay` in the process that makes the image. In a small change to
+    /// a large program, only what is new is looked at.
+    pub fn make_ready(&mut self) -> Aside {
+        let mut m = std::mem::take(&mut self.m);
+        let mut new: Vec<usize> = std::mem::take(&mut self.made).into_iter().map(|k| k as usize).collect();
+        new.sort_unstable();
+        let mut equal = std::mem::take(&mut self.stayed.equal);
+        self.merge_constants(&mut m, &new, &mut equal);
+        self.stayed.equal = equal;
+        let sizes = ftl_opt::optimize_some(&mut m, &new, &self.stayed.sizes);
+        self.m = m;
+        let mut aside = self.wanted();
+        self.parts.code.resize_with(self.m.syms.len(), || None);
+        let is_open = |k: &&u32| self.parts.code[**k as usize].is_none() && self.m.syms[**k as usize].def.is_function();
+        let todo: Vec<usize> = aside.wanted.iter().chain(&aside.apart).filter(is_open).map(|&k| k as usize).collect();
+        for (k, c) in todo.iter().zip(ftl_x64::compile_all(&self.m, &todo)) {
+            self.parts.code[*k] = Some(Box::new(c));
+        }
+        (aside.new, aside.sizes) = (new, sizes);
+        aside
+    }
+    /// What the program needs that is not in an object of an earlier build.
+    fn wanted(&self) -> Aside {
+        let mut out = Aside::default();
+        let mut seen = vec![0u8; self.m.syms.len()];
+        let mut work = self.starts.clone();
+        work.extend(self.stayed.apart.iter().filter(|s| !self.crate_of(**s).is_some_and(|k| self.is_gone(k))));
+        while let Some(s) = work.pop() {
+            if std::mem::replace(&mut seen[s.idx()], 1) != 0 || self.parts.places.get(s.idx()).is_some_and(|p| p.is_known()) {
+                continue;
+            }
+            let sym = &self.m.syms[s.idx()];
+            if sym.def.is_function() || matches!(sym.def, Def::Data(_)) {
+                if ftl_x64::is_apart(sym) { &mut out.apart } else { &mut out.wanted }.push(s.0);
+                out.ready += self.stayed.sizes.get(s.idx()).is_some_and(|n| n.is_some()) as usize;
+            }
+            if self.asm.contains_key(&s) && !self.stayed.asm.contains(&s) {
+                out.asm.insert(s);
+            }
+            if self.stayed.has(s) { work.extend(self.stayed.refs(s)) } else { self.refs_of(s, |s| work.push(s)) }
+        }
+        out.wanted.sort_unstable();
+        out.apart.sort_unstable();
+        out
+    }
+    /// The crate that has the definition behind a symbol, if there is one.
+    fn crate_of(&self, s: Sym) -> Option<u32> {
+        match self.items[s.idx()] {
+            Item::Fn(d, _) | Item::Tracked(d, _) | Item::ForC(d, _) | Item::Constructor(d, _) | Item::ByPointer(d, _) => Some(d),
+            Item::Virtual(d, _) | Item::Const(d, _) | Item::Anon(d, _) | Item::Promoted(d, ..) => Some(d),
+            Item::Static(d) | Item::Address(d) | Item::Main(d) => Some(d),
+            _ => None,
+        }
+        .map(|d| self.c.r.defs[d as usize].krate)
+    }
+    /// What the definition of a symbol refers to.
+    fn refs_of(&self, s: Sym, mut add: impl FnMut(Sym)) {
+        match &self.m.syms[s.idx()].def {
+            Def::Func(f) => refers_to(f, &mut add),
+            Def::Packed(p) => p.refs().for_each(|r| add(r.0)),
+            Def::Data(d) => d.relocs.iter().for_each(|r| add(r.sym)),
+            Def::Same(s) => add(*s),
+            Def::None => {}
+        }
+        if let Some(p) = self.asm.get(&s) {
+            p.syms.iter().for_each(|&s| add(s));
+        }
+    }
+    /// The module, of which only what `Aside` tells is part of the program.
+    pub fn finish_ready(&mut self) -> Module {
+        let mut m = std::mem::take(&mut self.m);
+        self.end_panics(&mut m);
+        m
+    }
+    /// After `make_ready`: from now on all of that is there for other builds. An object with this name has the
+    /// symbols in `places`.
+    pub fn stay(&mut self, aside: Aside, object: Option<String>, places: &[(u32, ftl_x64::Place)]) {
+        let names = self.names(aside.new.iter().map(|&k| k as u32));
+        for k in aside.new {
+            let s = Sym(k as u32);
+            let mut refs = vec![];
+            self.refs_of(s, |s| refs.push(s));
+            self.stayed.add(s, aside.sizes[k], refs.into_iter());
+            let sym = &mut self.m.syms[k];
+            if let Some(&n) = names.of.get(&s.0)
+                && sym.linkage == Linkage::Local
+            {
+                sym.name = names.all[n as usize].clone();
+            }
+        }
+        self.stayed.asm.extend(aside.asm);
+        self.stayed.apart.extend(aside.apart.into_iter().map(Sym));
+        self.stayed.apart.sort_unstable_by_key(|s| s.0);
+        self.stayed.apart.dedup();
+        self.parts.objects.extend(object);
+        self.parts.places.resize(self.m.syms.len(), Default::default());
+        for &(k, p) in places {
+            self.parts.places[k as usize] = p;
+            self.parts.code[k as usize] = None;
+        }
+        self.exports.clear();
+        self.starts.clear();
+    }
+    /// For a build that goes on from an earlier one, before its crates are taken in: these are not part of it.
+    pub fn go_on_without(&mut self, gone: Vec<bool>) {
+        self.gone = gone;
+        let r = &self.c.r;
+        self.exported.retain(|_, d| self.gone.get(r.defs[*d as usize].krate as usize) != Some(&true));
+    }
+    pub fn is_gone(&self, krate: u32) -> bool {
+        self.gone.get(krate as usize) == Some(&true)
     }
     /// Optimizes the functions made so far and keeps them for `program`s to come.
     pub fn prepare(&mut self) {
+        // Some were made only to evaluate constants. All that these refer to has to be there, too.
+        let all = (0..self.m.syms.len()).filter(|&k| self.m.syms[k].def.is_function()).map(|k| Sym(k as u32)).collect();
+        let seen = self.reach(all);
         self.own = Some(self.c.r.s.crates.len() as u32);
-        // Those from an earlier time are made again, for calls that only now can be replaced.
-        let raw: Vec<Option<Function>> = self.m.syms.iter().map(|s| if let Def::Func(f) = &s.def { Some(Function::clone(f)) } else { None }).collect();
-        // Some were made only to evaluate constants.
-        for s in &mut self.m.syms {
-            if let Def::Func(f) = &mut s.def {
-                settle(f, self.in_const);
+        self.made.clear();
+        let new: Vec<usize> = (0..seen.len()).filter(|&k| seen[k]).collect();
+        for &k in &new {
+            if let Def::Func(f) = &self.m.syms[k].def {
+                self.stayed.raw.insert(k as u32, Box::new(ftl_opt::pack(f)));
             }
         }
         let sizes = ftl_opt::optimize_library(&mut self.m);
-        self.code = self.m.syms.iter().map(|s| if let Def::Func(f) = &s.def { Some(ftl_x64::compile_function(&self.m, f)) } else { None }).collect();
-        self.ready = raw
-            .into_iter()
-            .zip(sizes)
-            .enumerate()
-            .map(|(k, (raw, size))| match std::mem::replace(&mut self.m.syms[k].def, Def::None) {
-                Def::Func(f) => {
-                    self.m.syms[k].def = Def::Func(Box::new(raw?));
-                    Some((*f, size?))
-                }
-                d => {
-                    self.m.syms[k].def = d;
-                    None
-                }
-            })
-            .collect();
+        self.parts.code.resize_with(self.m.syms.len(), || None);
+        for &k in &new {
+            if let Def::Func(f) = &self.m.syms[k].def {
+                self.parts.code[k] = Some(Box::new(ftl_x64::compile_function(&self.m, f)));
+            }
+        }
+        for &k in &new {
+            if let Def::Func(f) = &self.m.syms[k].def {
+                self.m.syms[k].def = Def::Packed(Box::new(ftl_opt::pack(f)));
+            }
+        }
+        self.stay(Aside { new, sizes, ..Aside::default() }, None, &[]);
+    }
+    /// Forgets all functions that are optimized, for a program without any.
+    pub fn start_over(&mut self) {
+        for k in 0..self.stayed.spans.len() {
+            self.stayed.leave(Sym(k as u32));
+            if self.m.syms[k].def.is_function() {
+                self.m.syms[k].def = Def::None;
+            }
+        }
+        self.parts.code.clear();
+    }
+    /// The value of a constant or static that is made.
+    pub fn data(&self, s: Sym) -> Option<&Data> {
+        match &self.m.syms[self.m.real(s).idx()].def {
+            Def::Data(d) => Some(d),
+            _ => None,
+        }
+    }
+    /// A function as it was before it was optimized, if that happened in an earlier build.
+    fn as_made(&mut self, s: Sym) -> Option<Function> {
+        if !self.stayed.has(s) || self.stayed.sizes[s.idx()].is_none() && !matches!(self.m.syms[s.idx()].def, Def::Same(_)) {
+            return None;
+        }
+        if let Some(p) = self.stayed.raw.get(&s.0) {
+            return Some(p.unpack());
+        }
+        let i = self.items[s.idx()].clone();
+        self.making.push(i.clone());
+        let mut f = self.function(&i);
+        self.making.pop();
+        ftl_opt::prepare(&mut f);
+        Some(f)
     }
 }
 
@@ -1301,7 +1567,18 @@ impl Low<'_> {
             ("types with arguments put in", of_map(&self.monos)),
             ("layouts", of_map(&self.layouts) + self.shapes.iter().map(|l| size_of::<layout::Layout>() + of_vec(&l.fields)).sum::<usize>()),
             ("what calls go to", of_map(&self.targets) + of_map(&self.drops)),
-            ("library", self.ready.capacity() * size_of::<Option<(Function, u32)>>() + self.code.capacity() * size_of::<Option<ftl_x64::Code>>()),
+            (
+                "machine code",
+                of_vec(&self.parts.code)
+                    + self
+                        .parts
+                        .code
+                        .iter()
+                        .flatten()
+                        .map(|c| size_of::<ftl_x64::Code>() + of_vec(&c.bytes) + of_vec(&c.relocs) + of_vec(&c.pads) + of_vec(&c.saved))
+                        .sum::<usize>(),
+            ),
+            ("what refers to what", of_vec(&self.stayed.spans) + of_vec(&self.parts.places) + of_vec(&self.stayed.refs) + of_vec(&self.stayed.sizes)),
         ]);
         out
     }

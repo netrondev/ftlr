@@ -140,6 +140,11 @@ pub struct Cx<'a> {
     pub held: std::collections::HashSet<(u32, List), std::hash::BuildHasherDefault<ftl_resolve::Fx>>,
     /// Whether types without parameters have a trait such as `Send`.
     pub(crate) auto_known: Map<(u32, Ty), crate::infer::Tri>,
+    /// The lifetimes that types bind, with the numbers of `Binds`.
+    pub(crate) binds: Map<String, u32>,
+    pub(crate) binds_text: Vec<String>,
+    /// While a type is written: those around that bind lifetimes, and the place in each.
+    pub(crate) around: Vec<(Binds, String)>,
     /// What each crate has in `#![feature(..)]`.
     features: Vec<Set<u32>>,
     unstable: Map<u32, u32>,
@@ -194,7 +199,7 @@ pub fn key(t: Kind) -> Option<u32> {
         Kind::Slice(_) => k(3, 0),
         Kind::Array(..) => k(4, 0),
         Kind::Tuple(l) => k(5, l.1),
-        Kind::FnPtr(_, c) => k(6, c as u32),
+        Kind::FnPtr(_, c, _) => k(6, c as u32),
         Kind::Dyn(d, ..) => k(7, d),
         Kind::Never => k(8, 0),
         Kind::Closure(n, _) => k(9, n),
@@ -259,6 +264,9 @@ impl<'a> Cx<'a> {
             held: Default::default(),
             auto_known: Map::default(),
             settled: Default::default(),
+            binds: Map::default(),
+            binds_text: vec![],
+            around: vec![],
             features: vec![],
             indexed: 1,
             noted: 0,
@@ -282,26 +290,26 @@ impl<'a> Cx<'a> {
         c.extend();
         c
     }
-    /// Makes room for as much again as there is.
-    pub fn reserve(&mut self) {
-        self.r.reserve();
-        self.t.reserve();
-        self.generics.reserve(self.generics.len());
-        self.bounds.reserve(self.bounds.len());
-        self.sigs.reserve(self.sigs.len());
-        self.impls.reserve(self.impls.len());
-        self.autos.reserve(self.autos.len());
-        self.params.reserve(self.params.len());
-        self.fields.reserve(self.fields.len());
-        self.types.reserve(self.types.len());
-        self.by_trait.reserve(self.by_trait.len());
-        self.inherent.reserve(self.inherent.len());
-        self.in_traits.reserve(self.in_traits.len());
-        self.trees.reserve(self.trees.len());
-        self.closures.reserve(self.closures.len());
-        self.captures.reserve(self.captures.len());
+    /// Makes room for more: one `part`th of what there is.
+    pub fn reserve(&mut self, part: usize) {
+        self.r.reserve(part);
+        self.t.reserve(part);
+        self.generics.reserve(self.generics.len() / part);
+        self.bounds.reserve(self.bounds.len() / part);
+        self.sigs.reserve(self.sigs.len() / part);
+        self.impls.reserve(self.impls.len() / part);
+        self.autos.reserve(self.autos.len() / part);
+        self.params.reserve(self.params.len() / part);
+        self.fields.reserve(self.fields.len() / part);
+        self.types.reserve(self.types.len() / part);
+        self.by_trait.reserve(self.by_trait.len() / part);
+        self.inherent.reserve(self.inherent.len() / part);
+        self.in_traits.reserve(self.in_traits.len() / part);
+        self.trees.reserve(self.trees.len() / part);
+        self.closures.reserve(self.closures.len() / part);
+        self.captures.reserve(self.captures.len() / part);
         if let Some(b) = &mut self.spare {
-            b.locals.reserve(b.locals.len());
+            b.locals.reserve(b.locals.len() / part);
         }
     }
     /// Takes in the crates that the resolver has since the last time, or since `new`.
@@ -522,7 +530,7 @@ impl<'a> Cx<'a> {
         })
     }
     /// A path in brackets that a macro's type fragment left, or through `for<..>`.
-    fn path_of(&self, a: u32, x: u32) -> u32 {
+    pub(crate) fn path_of(&self, a: u32, x: u32) -> u32 {
         let n = self.r.ast(a).nodes[x as usize];
         if n.kind == K::ForAll { self.path_of(a, n.b) } else { x }
     }
@@ -858,7 +866,7 @@ impl<'a> Cx<'a> {
         }
         Some((d, args))
     }
-    fn is_call_form(&self, a: u32, seg: u32) -> bool {
+    pub(crate) fn is_call_form(&self, a: u32, seg: u32) -> bool {
         let ast = self.r.ast(a);
         let s = ast.nodes[seg as usize];
         let t = &ast.tokens;
@@ -1063,6 +1071,19 @@ impl<'a> Cx<'a> {
         }
         t.kind[k] == IDENT && t.data[k] == kw::extern_ && self.is_c(def.ast, k as u32)
     }
+    /// The rules that a function names, if they are neither Rust's nor those of C on this system. Those with
+    /// `"custom"` are only assembly, which knows by itself what it is given.
+    pub fn other_rules(&self, d: u32) -> Option<&str> {
+        let def = self.r.defs[d as usize];
+        let ast = self.r.ast(def.ast);
+        let (t, k) = (&ast.tokens, ast.nodes[def.node as usize].tok as usize);
+        if def.kind != K::Fn || k < 3 || t.kind[k - 2] != ftl_syntax::lex::TEXT {
+            return None;
+        }
+        let abi = text_of(&self.r.s.text, t.start[k - 2]).split('"').nth(1)?;
+        let known = ["C", "system", "cdecl", "sysv64", "custom"].contains(&abi.trim_end_matches("-unwind"));
+        (!known && !abi.to_ascii_lowercase().starts_with("rust")).then_some(abi)
+    }
     /// Whether a panic that would leave a function stops the program, as those with the rules of C
     /// that are not `"C-unwind"`.
     pub fn stops_panics(&self, d: u32) -> bool {
@@ -1103,6 +1124,7 @@ impl<'a> Cx<'a> {
             K::Never => return NEVER,
             K::Infer => return if cx.body { self.var() } else { ERROR },
             K::Paren => return self.ty(cx, a, n.a),
+            K::ForAll if ast.nodes[n.b as usize].kind == K::FnPtr => return self.pointer_ty(cx, a, n.b, n.a),
             K::With | K::ForAll => return self.ty(cx, a, n.b),
             K::TupleType => {
                 let xs: Vec<Ty> = ast.list(n.a).iter().map(|&y| self.ty(cx, a, y)).collect();
@@ -1114,19 +1136,7 @@ impl<'a> Cx<'a> {
             K::PtrMut => Kind::Ptr(true, self.ty(cx, a, n.a)),
             K::Slice => Kind::Slice(self.ty(cx, a, n.a)),
             K::Array => Kind::Array(self.ty(cx, a, n.a), self.constant(cx, a, n.b)),
-            K::FnPtr => {
-                let mut xs: Vec<Ty> = vec![];
-                for &p in ast.list(n.a) {
-                    if let Some(p) = self.r.strip(a, p)
-                        && ast.nodes[p as usize].kind != K::Variadic
-                    {
-                        xs.push(self.ty(cx, a, ast.nodes[p as usize].b));
-                    }
-                }
-                xs.push(if n.b == 0 { UNIT } else { self.ty(cx, a, n.b) });
-                let c = self.is_c(a, n.tok);
-                Kind::FnPtr(self.t.list(&xs), c)
-            }
+            K::FnPtr => return self.pointer_ty(cx, a, x, 0),
             K::Dyn => return self.dyn_ty(cx, a, ast.list(n.a)),
             K::ImplTrait => {
                 if let Some(&t) = self.hidden.get(&(a, x)) {
@@ -1149,6 +1159,23 @@ impl<'a> Cx<'a> {
             _ => return self.constant(cx, a, x),
         };
         self.t.make(k)
+    }
+    /// A function pointer in a `for<..>` with the parameters `list`.
+    fn pointer_ty(&mut self, cx: In, a: u32, x: u32, list: u32) -> Ty {
+        let ast = self.r.ast(a);
+        let n = ast.nodes[x as usize];
+        let mut xs: Vec<Ty> = vec![];
+        for &p in ast.list(n.a) {
+            if let Some(p) = self.r.strip(a, p)
+                && ast.nodes[p as usize].kind != K::Variadic
+            {
+                xs.push(self.ty(cx, a, ast.nodes[p as usize].b));
+            }
+        }
+        xs.push(if n.b == 0 { UNIT } else { self.ty(cx, a, n.b) });
+        let (c, binds) = (self.is_c(a, n.tok), self.binds_of_pointer(a, x, list));
+        let l = self.t.list(&xs);
+        self.t.make(Kind::FnPtr(l, c, binds))
     }
     /// `pattern_type!(u32 is 1..)`, whose tokens nothing has read yet.
     fn builtin_type(&mut self, cx: In, a: u32, open: u32) -> Ty {
@@ -1253,7 +1280,8 @@ impl<'a> Cx<'a> {
             flat.push(t);
         }
         let flat = self.t.list(&flat);
-        self.t.make(Kind::Dyn(d, own, flat))
+        let binds = self.binds_of_dyn(a, bounds);
+        self.t.make(Kind::Dyn(d, own, flat, binds))
     }
     /// The type of a path without its last `skip` segments.
     pub fn path_ty(&mut self, cx: In, a: u32, x: u32, skip: usize) -> Ty {
@@ -1322,7 +1350,8 @@ impl<'a> Cx<'a> {
                             Some((d, args)) => {
                                 let own = self.t.get(args)[1..].to_vec();
                                 let own = self.t.list(&own);
-                                self.t.make(Kind::Dyn(d, own, EMPTY))
+                                let binds = self.binds_of_trait(a, x);
+                                self.t.make(Kind::Dyn(d, own, EMPTY, binds))
                             }
                             None => ERROR,
                         }
@@ -1441,7 +1470,7 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        if let Kind::Dyn(d, own, _) = k {
+        if let Kind::Dyn(d, own, ..) = k {
             let mut args = vec![t];
             args.extend_from_slice(self.t.get(own));
             let args = self.t.list(&args);
@@ -1535,10 +1564,31 @@ impl<'a> Cx<'a> {
             None => {
                 let scope = if cx.body { self.i.scope } else { self.r.defs[cx.owner as usize].within };
                 self.anon.push((cx.owner, a, x, scope, of));
-                let l = self.identity(cx.owner);
+                // `impl Iterator<Item = [(); { ..; 4 }]>` is not part of its own length.
+                let l = if self.is_closed(a, x, cx.owner) { EMPTY } else { self.identity(cx.owner) };
                 self.t.make(Kind::Anon(self.anon.len() as u32 - 1, l))
             }
         }
+    }
+    /// Whether a block names no parameter of the item that it is in.
+    fn is_closed(&self, a: u32, x: u32, owner: u32) -> bool {
+        let (n, t) = (self.r.ast(a).nodes[x as usize], &self.r.ast(a).tokens);
+        if n.kind != K::Block || t.kind[n.tok as usize] != b'{' {
+            return false;
+        }
+        let mut params = vec![kw::Self_];
+        let mut d = owner;
+        while d != 0 && !matches!(self.r.defs[d as usize].kind, K::Mod | K::File) {
+            let (def, g) = (self.r.defs[d as usize], self.generics_node(d));
+            let ast = self.r.ast(def.ast);
+            if g != 0 {
+                let all = ast.list(ast.nodes[g as usize].a).iter().filter_map(|&p| self.r.strip(def.ast, p));
+                params.extend(all.map(|p| ast.tokens.data[ast.nodes[p as usize].tok as usize]));
+            }
+            d = def.parent;
+        }
+        // What a macro makes of it is not looked at.
+        (n.tok as usize..t.data[n.tok as usize] as usize).all(|k| t.kind[k] != b'!' && (t.kind[k] != IDENT || !params.contains(&t.data[k])))
     }
     /// The value of simple constant expressions.
     pub fn value(&mut self, a: u32, x: u32, depth: u32) -> Option<u64> {

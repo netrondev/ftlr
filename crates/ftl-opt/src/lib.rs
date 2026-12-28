@@ -144,7 +144,16 @@ pub fn optimize(m: &mut Module, level: Level) {
 pub fn optimize_library(m: &mut Module) -> Vec<Option<u32>> {
     let funcs = functions(m);
     // Who else will call them is not known.
-    let info = each(m, &funcs, &[], false);
+    sizes(each(m, &funcs, &everything(m), &[], false))
+}
+/// Optimizes the functions among these symbols, which nothing else refers to; returns the sizes of all. The
+/// others are optimized already and have the sizes `done`. They stay as they are, and none is looked at that is
+/// not called.
+pub fn optimize_some(m: &mut Module, new: &[usize], done: &[Option<u32>]) -> Vec<Option<u32>> {
+    let (funcs, data): (Vec<usize>, Vec<usize>) = new.iter().partition(|&&k| m.syms[k].def.is_function());
+    sizes(each(m, &funcs, &data, done, true))
+}
+fn sizes(info: Vec<Option<Info>>) -> Vec<Option<u32>> {
     info.into_iter().map(|i| i.map(|i| i.size | if i.calm { CALM } else { 0 })).collect()
 }
 fn take(m: &mut Module, k: usize) -> (Function, bool) {
@@ -168,14 +177,21 @@ pub fn optimize_rest(m: &mut Module, level: Level, done: &[Option<u32>]) {
         }
         return;
     }
-    each(m, &funcs, done, true);
+    each(m, &funcs, &everything(m), done, true);
     drop_unused(m);
 }
 
-fn each(m: &mut Module, funcs: &[usize], done: &[Option<u32>], whole: bool) -> Vec<Option<Info>> {
+/// All symbols, for `each` to look for data among them.
+fn everything(m: &Module) -> Vec<usize> {
+    (0..m.syms.len()).collect()
+}
+
+/// Optimizes `funcs`, but for those that are `done`. `data` has all symbols whose data may refer to them.
+fn each(m: &mut Module, funcs: &[usize], data: &[usize], done: &[Option<u32>], whole: bool) -> Vec<Option<Info>> {
     let is_done = |k: usize| done.get(k).copied().flatten();
-    let mut info: Vec<Option<Info>> = m.syms.iter().map(|_| None).collect();
-    let (order, calls) = callees_first(m, funcs);
+    let known = |k: usize| is_done(k).map(|n| Info { calm: n & CALM != 0, size: n & !CALM, only_calls: None });
+    let mut info: Vec<Option<Info>> = (0..m.syms.len()).map(known).collect();
+    let (order, calls) = callees_first(m, funcs, data);
     for k in funcs {
         let size = || match &m.syms[*k].def {
             Def::Func(f) => inline::size(f),
@@ -307,11 +323,11 @@ fn waves(m: &Module, order: &[usize]) -> Vec<Vec<usize>> {
 
 /// Functions in an order where callees mostly come before callers, and for each symbol the number
 /// of calls to it, if it is only called.
-fn callees_first(m: &Module, funcs: &[usize]) -> (Vec<usize>, Vec<Option<u32>>) {
+fn callees_first(m: &Module, funcs: &[usize], data: &[usize]) -> (Vec<usize>, Vec<Option<u32>>) {
     let mut calls = vec![Some(0u32); m.syms.len()];
     let mut callees: Vec<Vec<u32>> = vec![vec![]; m.syms.len()];
-    for s in &m.syms {
-        if let Def::Data(d) = &s.def {
+    for &k in data {
+        if let Def::Data(d) = &m.syms[k].def {
             d.relocs.iter().for_each(|r| calls[r.sym.idx()] = None);
         }
     }
@@ -373,6 +389,15 @@ fn callees_first(m: &Module, funcs: &[usize]) -> (Vec<usize>, Vec<Option<u32>>) 
 
 /// Removes local functions and data that nothing refers to any more.
 fn drop_unused(m: &mut Module) {
+    let used = used(m);
+    for (k, s) in m.syms.iter_mut().enumerate() {
+        if !used[k] {
+            s.def = Def::None;
+        }
+    }
+}
+/// The symbols that others can use, with all that these refer to.
+fn used(m: &Module) -> Vec<bool> {
     let mut used: Vec<bool> = m.syms.iter().map(|s| s.linkage != Linkage::Local || s.section.is_some()).collect();
     if let Some(s) = m.personality {
         used[s.idx()] = true;
@@ -395,9 +420,5 @@ fn drop_unused(m: &mut Module) {
             Def::None => {}
         }
     }
-    for (k, s) in m.syms.iter_mut().enumerate() {
-        if !used[k] {
-            s.def = Def::None;
-        }
-    }
+    used
 }

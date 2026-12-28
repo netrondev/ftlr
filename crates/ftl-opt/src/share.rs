@@ -11,7 +11,7 @@ use ftl_ir::*;
 use crate::cfg::{Graph, last};
 
 /// Up to this size memory has a place of its own. It may be a flag, which has a value all the time.
-pub const OWN: u64 = 8;
+pub const OWN: u64 = 0;
 /// More than these are not compared, but have places of their own.
 const AT_MOST: usize = 4096;
 const NONE: u32 = u32::MAX;
@@ -107,9 +107,164 @@ fn has(row: &[u64], k: usize) -> bool {
     row[k / 64] >> (k % 64) & 1 != 0
 }
 
+/// What a flag is set to when a future goes on.
+#[derive(Clone)]
+pub struct Flag {
+    pub at: Value,
+    pub on: bool,
+    pub mark: bool,
+}
+
+/// Flags whose value is known at each place where the future waits, as that says how far it is. They
+/// are taken out of `frame`; gives for each place in `waits` those that are read afterwards, and
+/// whether they are set, unless they are marks, which are off at the start of each call.
+pub fn known_flags(f: &Function, frame: &mut Vec<Value>, waits: &[Block]) -> Vec<Vec<Flag>> {
+    let mut number = vec![NONE; f.insts.len()];
+    let flags: Vec<Value> = frame.iter().copied().filter(|v| matches!(f.inst(*v).op, Op::Alloca { size: 1, .. })).collect();
+    flags.iter().enumerate().for_each(|(k, v)| number[v.idx()] = k as u32);
+    let starts = |p: Value| f.blocks[0].iter().any(|v| matches!(f.inst(*v).op, Op::Mark { ptr, on: false } if ptr == p));
+    let mut marks = vec![false; flags.len()];
+    // Whoever has the address may do anything.
+    for v in f.blocks.iter().flatten() {
+        match &f.inst(*v).op {
+            Op::Load(_) if f.ty(*v) == Ty::I8 => {}
+            Op::Mark { ptr, .. } => {
+                let k = number[ptr.idx()];
+                if k != NONE && !std::mem::replace(&mut marks[k as usize], true) && !starts(*ptr) {
+                    number[ptr.idx()] = NONE;
+                }
+            }
+            Op::Store { val, .. } if f.ty(*val) == Ty::I8 => number[val.idx()] = NONE,
+            Op::Suspend { .. } | Op::Gone(_) => {}
+            op => op.for_each_operand(|x| number[x.idx()] = NONE),
+        }
+    }
+    // Code for panics may come next at any time, and looks at marks alone.
+    for (b, _) in landed(f).iter().enumerate().filter(|b| *b.1) {
+        for v in &f.blocks[b] {
+            f.inst(*v).op.for_each_operand(|x| {
+                if number[x.idx()] != NONE && !marks[number[x.idx()] as usize] {
+                    number[x.idx()] = NONE;
+                }
+            });
+        }
+    }
+    let n = flags.len();
+    let mut found = vec![vec![]; waits.len()];
+    if flags.iter().all(|v| number[v.idx()] == NONE) {
+        return found;
+    }
+    let (g, count) = (Graph::new(f), f.blocks.len());
+    // Whether each may be 0 at the start of a block, and whether it may be something else.
+    let mut may = [Rows::new(count, n), Rows::new(count, n)];
+    let words = may[0].words;
+    let clear = |row: &mut [u64], k: u32| row[k as usize / 64] &= !(1 << (k % 64));
+    let follow = |b: u32, now: &mut [Vec<u64>; 2]| {
+        for v in &f.blocks[b as usize] {
+            let (ptr, (off, on)) = match f.inst(*v).op {
+                Op::Mark { ptr, on } => (ptr, (!on, on)),
+                Op::Store { ptr, val } => match f.inst(val).op {
+                    Op::Const(0) => (ptr, (true, false)),
+                    Op::Const(1) => (ptr, (false, true)),
+                    _ => (ptr, (true, true)),
+                },
+                _ => continue,
+            };
+            let k = number[ptr.idx()];
+            if k != NONE {
+                for (row, is) in now.iter_mut().zip([off, on]) {
+                    if is { set(row, k) } else { clear(row, k) }
+                }
+            }
+        }
+    };
+    let mut waiting = vec![true; count];
+    let mut now = [vec![0; words], vec![0; words]];
+    let mut again = true;
+    while std::mem::take(&mut again) {
+        for &b in &g.order {
+            if !std::mem::replace(&mut waiting[b as usize], false) {
+                continue;
+            }
+            now.iter_mut().zip(&may).for_each(|(x, y)| x.copy_from_slice(y.row(b as usize)));
+            follow(b, &mut now);
+            // Not all branches on constants are gone by now.
+            let only = match last(f, b) {
+                Op::CondBr { cond, t, f: no } => match f.inst(*cond).op {
+                    Op::Const(k) => Some(if k != 0 { *t } else { *no }),
+                    _ => None,
+                },
+                _ => None,
+            };
+            last(f, b).for_each_successor(|s| {
+                if only.is_some_and(|o| o != s) {
+                    return;
+                }
+                let mut more = false;
+                for (to, from) in may.iter_mut().zip(&now) {
+                    to.row_mut(s.idx()).iter_mut().zip(from).for_each(|(x, y)| {
+                        more |= y & !*x != 0;
+                        *x |= y;
+                    });
+                }
+                if more {
+                    waiting[s.idx()] = true;
+                    again = true;
+                }
+            });
+        }
+    }
+    // Which are read before they are written again.
+    let mut read = Rows::new(count, n);
+    let mut again = true;
+    while std::mem::take(&mut again) {
+        for &b in g.order.iter().rev() {
+            let mut later = vec![0; words];
+            last(f, b).for_each_successor(|s| later.iter_mut().zip(read.row(s.idx())).for_each(|(x, y)| *x |= y));
+            for v in f.blocks[b as usize].iter().rev() {
+                match f.inst(*v).op {
+                    Op::Load(p) if number[p.idx()] != NONE => set(&mut later, number[p.idx()]),
+                    Op::Store { ptr, .. } if number[ptr.idx()] != NONE => clear(&mut later, number[ptr.idx()]),
+                    _ => {}
+                }
+            }
+            if read.row(b as usize) != later {
+                read.row_mut(b as usize).copy_from_slice(&later);
+                again = true;
+            }
+        }
+    }
+    let at: Vec<([Vec<u64>; 2], Vec<u64>)> = waits
+        .iter()
+        .map(|b| {
+            now.iter_mut().zip(&may).for_each(|(x, y)| x.copy_from_slice(y.row(b.idx())));
+            follow(b.0, &mut now);
+            let mut later = vec![0; words];
+            last(f, b.0).for_each_successor(|s| later.iter_mut().zip(read.row(s.idx())).for_each(|(x, y)| *x |= y));
+            (now.clone(), later)
+        })
+        .collect();
+    for (k, &v) in flags.iter().enumerate() {
+        let read = |later: &[u64]| marks[k] || has(later, k);
+        if number[v.idx()] == NONE || at.iter().any(|(now, later)| read(later) && has(&now[0], k) && has(&now[1], k)) {
+            continue;
+        }
+        frame.retain(|x| *x != v);
+        for ((now, later), out) in at.iter().zip(&mut found) {
+            let on = has(&now[1], k);
+            if marks[k] && on || !marks[k] && read(later) {
+                out.push(Flag { at: v, on, mark: marks[k] });
+            }
+        }
+    }
+    found
+}
+
 /// Memory whose place others may have at another time, and which of these are needed together.
 pub struct Shared {
     pub which: Vec<Value>,
+    /// Which of these ever have a value while the future waits. The others need no place.
+    kept: Rows,
     together: Rows,
 }
 
@@ -184,22 +339,28 @@ impl Shared {
             events.push(of);
         }
         let mut together = Rows::new(n, n);
+        let mut kept = Rows::new(1, n);
         if n > 0 {
             let g = Graph::new(f);
-            let follow = |b: usize, now: &mut [u64], mut seen: Option<&mut Rows>| {
+            let follow = |b: usize, now: &mut [u64], mut seen: Option<(&mut Rows, &mut Rows)>| {
                 for e in &events[b] {
                     match *e {
                         Event::Use(from, to) => {
                             let list = &used[from as usize..to as usize];
                             list.iter().for_each(|&k| set(now, k));
-                            if let Some(rows) = &mut seen {
+                            if let Some((rows, _)) = &mut seen {
                                 for &k in list {
                                     rows.row_mut(k as usize).iter_mut().zip(&*now).for_each(|(x, y)| *x |= y);
                                 }
                             }
                         }
                         Event::Gone(k) => now[k as usize / 64] &= !(1 << (k % 64)),
-                        Event::Wait(k) => now.iter_mut().zip(needed.row(k as usize)).for_each(|(x, y)| *x &= y),
+                        Event::Wait(k) => {
+                            now.iter_mut().zip(needed.row(k as usize)).for_each(|(x, y)| *x &= y);
+                            if let Some((_, kept)) = &mut seen {
+                                kept.row_mut(0).iter_mut().zip(&*now).for_each(|(x, y)| *x |= y);
+                            }
+                        }
                     }
                 }
             };
@@ -229,23 +390,31 @@ impl Shared {
             }
             for &b in &g.order {
                 now.copy_from_slice(before.row(b as usize));
-                follow(b as usize, &mut now, Some(&mut together));
+                follow(b as usize, &mut now, Some((&mut together, &mut kept)));
             }
         }
         let Function { blocks, insts, .. } = f;
         blocks.iter_mut().for_each(|b| b.retain(|v| !matches!(insts[v.idx()].op, Op::Gone(_))));
-        Shared { which, together }
+        Shared { which, kept, together }
     }
-    /// Gives each its place after `from`, and also where all of them end.
-    pub fn places(&self, f: &Function, from: u64) -> (Vec<u64>, u64) {
-        let mut places: Vec<u64> = vec![];
+    /// What only has a value between two places to wait.
+    pub fn needless(&self) -> impl Iterator<Item = Value> {
+        self.which.iter().enumerate().filter(|(k, _)| !has(self.kept.row(0), *k)).map(|(_, v)| *v)
+    }
+    /// Gives each that needs one its place after `from`, and also where all of them end.
+    pub fn places(&self, f: &Function, from: u64) -> (Vec<Option<u64>>, u64) {
+        let mut places: Vec<Option<u64>> = vec![];
         let mut taken: Vec<(u64, u64)> = vec![];
         let mut end = from;
         // The largest come first.
         for (k, v) in self.which.iter().enumerate() {
             let Op::Alloca { size, align } = f.inst(*v).op else { unreachable!() };
+            if !has(self.kept.row(0), k) {
+                places.push(None);
+                continue;
+            }
             taken.clear();
-            for (j, &at) in places.iter().enumerate() {
+            for (j, at) in places.iter().enumerate().filter_map(|(j, p)| Some((j, (*p)?))) {
                 if has(self.together.row(k), j) || has(self.together.row(j), k) {
                     let Op::Alloca { size, .. } = f.inst(self.which[j]).op else { unreachable!() };
                     taken.push((at, at + size));
@@ -259,7 +428,7 @@ impl Shared {
                 }
                 at = at.max(b.next_multiple_of(align as u64));
             }
-            places.push(at);
+            places.push(Some(at));
             end = end.max(at + size);
         }
         (places, end)

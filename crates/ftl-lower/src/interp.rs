@@ -133,7 +133,7 @@ impl Low<'_> {
         let t = self.mono(of.ret, of.args);
         let s = self.sym(i);
         self.make(s);
-        let Def::Data(x) = &self.m.syms[s.idx()].def else { return None };
+        let x = self.data(s)?;
         let mut b = [0; 16];
         let n = x.bytes.len().min(16);
         b[..n].copy_from_slice(&x.bytes[..n]);
@@ -208,7 +208,7 @@ impl Low<'_> {
         if !self.interp.pieces[p as usize].ready {
             let s = self.interp.pieces[p as usize].sym.unwrap();
             self.make(s);
-            let Def::Data(d) = &self.m.syms[s.idx()].def else { return Err(format!("it reads {}", self.m.syms[s.idx()].name)) };
+            let Some(d) = self.data(s) else { return Err(format!("it reads {}", self.m.syms[s.idx()].name)) };
             let (mut bytes, relocs) = (d.bytes.clone(), d.relocs.clone());
             for r in relocs {
                 let q = self.piece_for(r.sym);
@@ -243,6 +243,11 @@ impl Low<'_> {
         }
         if let Some(f) = self.interp.code.get(&s) {
             let f = f.clone();
+            return self.run(&f, args);
+        }
+        if let Some(f) = self.as_made(s) {
+            let f = Rc::new(f);
+            self.interp.code.insert(s, f.clone());
             return self.run(&f, args);
         }
         self.make(s);

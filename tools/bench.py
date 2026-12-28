@@ -6,8 +6,8 @@
 Each round builds the package from nothing three times: `cargo build`, `cargo build --release` and
 `cargo ftlr build`. Printed are the median, the fastest and the slowest of the rounds, and the CPU
 time. With `--change FILE`, a line is added to that file after each build and the build is timed again,
-twice: ftlr prepares for more changes in the background when it sees the first one. The second change comes
-when that is done. The file gets its old content back. `--cores N` allows only that many cores.
+twice. ftlr prepares for changes in the background after a build; the next change comes when that is
+done. The file gets its old content back. `--cores N` allows only that many cores.
 
 Dependencies are downloaded before the first round, and what is built goes to a directory that is
 removed afterwards (in $TMPDIR if that is set, otherwise in DIRECTORY/target).
@@ -31,7 +31,7 @@ def run(command, where, env, cores):
 
 def settle(target):
     """Waits until ftlr is done with what it does in the background."""
-    for lock in glob.glob(f"{target}/ftlr/*/incremental/*.ftlr/lock"):
+    for lock in glob.glob(f"{target}/ftlr/*/incremental/*.ftlr/image-*.lock"):
         with open(lock) as f:
             fcntl.flock(f, fcntl.LOCK_EX)
 
@@ -58,6 +58,7 @@ def main():
                 env = dict(os.environ, CARGO_TARGET_DIR=target, CARGO_TERM_COLOR="never")
                 command = [*command, *a.cargo]
                 times[k, "clean"].append(run(command, where, env, a.cores))
+                settle(target)
                 if a.change:
                     file = os.path.join(where, a.change)
                     old = open(file).read()

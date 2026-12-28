@@ -106,7 +106,7 @@ type Change = (&'static str, &'static str, &'static str);
 /// The name of a step, its changes, and whether it goes on from an earlier build.
 const STEPS: &[(&str, &[Change], bool)] = &[
     ("the first build", &[], false),
-    ("a changed program", &[("app/src/main.rs", "// more", "println!(\"more\");\n    // more")], false),
+    ("a changed program", &[("app/src/main.rs", "// more", "println!(\"more\");\n    // more")], true),
     ("changed again", &[("app/src/main.rs", "println!(\"more\");", "println!(\"even more {}\", rect!(1, 1).twice());")], true),
     (
         "new impls for types of others",
@@ -142,7 +142,7 @@ const STEPS: &[(&str, &[Change], bool)] = &[
         ],
         true,
     ),
-    ("a changed library", &[("shapes/src/lib.rs", "self.w * self.h }", "self.w * self.h + 0.5 }")], false),
+    ("a changed library", &[("shapes/src/lib.rs", "self.w * self.h }", "self.w * self.h + 0.5 }")], true),
     (
         "a constant, a static and a generic function",
         &[
@@ -176,7 +176,7 @@ const STEPS: &[(&str, &[Change], bool)] = &[
     ("a file next to the source of a library", &[("words/assets/more.txt", "of words", "of the words")], true),
     ("a module", &[("words/src/count.rs", ".count() }", ".count() * 10 }")], true),
     ("what a build script writes", &[("words/numbers.txt", "2, 3", "4, 9, 16")], true),
-    ("a macro", &[("macros/src/lib.rs", "the {name}", "a {name}")], false),
+    ("a macro", &[("macros/src/lib.rs", "the {name}", "a {name}")], true),
     ("the program after the macro", &[("app/src/main.rs", "\"2\"", "\"2nd\"")], true),
     (
         "a function for others",
@@ -205,13 +205,33 @@ impl Workspace {
     fn cargo(&self) -> Command {
         let mut c = Command::new(&self.cargo);
         c.current_dir(&self.dir).env("CARGO_TARGET_DIR", self.target.join("changes-built")).env_remove("CARGO_INCREMENTAL");
+        // Cargo turns incremental builds off where these are set.
+        c.env_remove("CI").env_remove("TF_BUILD");
         c
     }
     fn ftlr(&self) -> Command {
         let mut c = Command::new(self.target.join("release/cargo-ftlr"));
         c.current_dir(&self.dir).env("CARGO_TARGET_DIR", self.target.join("changes-built")).env_remove("CARGO_INCREMENTAL");
+        c.env_remove("CI").env_remove("TF_BUILD");
         c.env("FTLR_HOME", self.target.join("ftlr-home")).env("CARGO", &self.cargo).env("FTLR_WAIT", "1");
+        // The other tests leave some, too.
+        c.env("FTLR_KEPT", "100");
         c
+    }
+    /// What earlier builds left for the next one.
+    fn kept(&self) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = vec![self.target.join("changes-built/ftlr/debug")];
+        let mut files = vec![];
+        while let Some(d) = all.pop() {
+            for p in std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()) {
+                if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("image-")) {
+                    files.push(p);
+                } else if p.is_dir() {
+                    all.push(p);
+                }
+            }
+        }
+        files
     }
     fn change(&self, (file, from, to): Change) {
         let path = self.dir.join(file);
@@ -252,7 +272,8 @@ fn builds_after_changes_are_right() {
         run(w.cargo().arg("build"));
         let said = String::from_utf8(run(w.ftlr().arg("build")).stderr).unwrap();
         assert_eq!(w.output("debug"), w.output("ftlr/debug"), "after the step `{name}`");
-        assert_eq!(said.contains("ftlr: went on from"), *goes_on, "whether `{name}` goes on from an earlier build:\n{said}");
+        let went_on = said.contains("ftlr: went on from");
+        assert_eq!(went_on, *goes_on, "whether `{name}` goes on from an earlier build, of which there is {:?}:\n{said}", w.kept());
     }
 
     for value in ["one", "two"] {
@@ -271,13 +292,13 @@ fn builds_after_changes_are_right() {
     run(w.ftlr().arg("build"));
     assert_eq!(w.output("debug"), w.output("ftlr/debug"), "after a mistake");
 
-    // Others may use a function by its name, wherever they are, so there is no image without its crate.
+    // A build goes on from the first one.
     std::fs::remove_dir_all(w.target.join("changes-built/ftlr/debug/incremental")).unwrap();
     for (from, to) in [("i32 { 6 }", "i32 { 7 }"), ("i32 { 7 }", "i32 { 8 }"), ("i32 { 8 }", "i32 { 9 }")] {
         w.change(("app/src/main.rs", from, to));
         run(w.cargo().arg("build"));
         let said = String::from_utf8(run(w.ftlr().arg("build")).stderr).unwrap();
-        assert!(!said.contains("ftlr: went on from"), "{said}");
+        assert_eq!(said.contains("ftlr: went on from"), to != "i32 { 7 }", "{said}");
         assert_eq!(w.output("debug"), w.output("ftlr/debug"), "with {to}");
     }
 

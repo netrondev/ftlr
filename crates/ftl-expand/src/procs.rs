@@ -205,6 +205,12 @@ impl Session {
                 public.push(is_public(ast.list(n.a)[0]));
             }
         }
+        let defines: Vec<_> = ast.nodes.iter().filter(|n| n.kind == Kind::MacroDef).map(|n| (module_at(n.tok), ast.tokens.data[n.tok as usize])).collect();
+        let name_at = |x: u32| ast.nodes[x as usize].tok;
+        let files: Vec<_> = ast.events.iter().filter(|e| e.what == What::File).map(|e| name_at(e.node)).collect();
+        let files: Vec<_> = files.into_iter().map(|tok| (module_at(tok), ast.tokens.data[tok as usize])).collect();
+        self.crates[krate].defines.extend(defines);
+        self.crates[krate].files.extend(files);
         for (at, path) in placed {
             self.crates[krate].placed.entry(at).or_default().push(path);
         }
@@ -317,9 +323,14 @@ impl Session {
         if modules.is_empty() {
             // `use name as other;` for a macro defined above it.
             let c = &self.crates[from.0];
+            let here = (from.1, *last);
+            // Its own is not read yet, and one of that name in another module is not meant.
+            if !self.late && c.defines.contains(&here) && !c.defined.contains_key(&here) {
+                return None;
+            }
             return c
                 .defined
-                .get(&(from.1, *last))
+                .get(&here)
                 .or_else(|| c.macros.get(last))
                 .copied()
                 .filter(|&m| self.is_sort(m, sort))
@@ -376,17 +387,24 @@ impl Session {
                 _ if word.starts_with("$crate") => (word[6..].parse().ok()?, 0),
                 _ => match self.module_in(from, at, name, seen) {
                     Some(m) => m,
-                    None if n == 0 => (self.crates[at.0].unit.deps.iter().find(|d| d.0 == word)?.1, 0),
+                    None if n == 0 && !self.is_to_come(at, name) => (self.crates[at.0].unit.deps.iter().find(|d| d.0 == word)?.1, 0),
                     None => return None,
                 },
             };
         }
         Some(at)
     }
+    /// Whether a module is in a file that will be read: others of that name are not meant.
+    fn is_to_come(&self, (k, m): (usize, u32), name: u32) -> bool {
+        !self.late && self.crates[k].files.contains(&(m, name)) && !self.crates[k].modules.contains_key(&(m, name))
+    }
     fn module_in(&self, who: (usize, u32), (k, m): (usize, u32), name: u32, seen: &mut HashSet<(usize, u32, u32)>) -> Option<(usize, u32)> {
         let c = &self.crates[k];
         if let Some(&to) = c.modules.get(&(m, name)) {
             return Some((k, to));
+        }
+        if self.is_to_come((k, m), name) {
+            return None;
         }
         if !seen.insert((k, m | 1 << 31, name)) {
             return None;

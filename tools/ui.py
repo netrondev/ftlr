@@ -27,7 +27,11 @@ SKIP = re.compile(r"^//@ *(?:\[[^]]*\] *)?(aux-|proc-macro|revisions|compile-fla
 def pick():
     skipped = collections.Counter()
     out = []
+    # Directories with files that belong to other tests, which rustc's runner leaves out, too.
+    parts = {d.parent for d in tests.rglob("compiletest-ignore-dir")}
     for f in sorted(tests.rglob("*.rs")):
+        if parts.intersection(f.parents):
+            continue
         text = f.read_text(errors="replace")
         if not re.search(r"^//@ *run-pass", text, re.M):
             continue
@@ -59,7 +63,7 @@ def one(t):
     d = work / name.replace("/", "+")[:-3]
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir()
-    env = dict(os.environ, FTL_EDITION=edition, FTL_MEMORY="1.5", FTL_WHERE="1", PATH=f'{ROOT}/.toolchain/bin:{os.environ["PATH"]}')
+    env = dict(os.environ, FTL_EDITION=edition, FTL_MEMORY="1.5", FTL_WHERE="1", RUST_TEST_TMPDIR=str(d), PATH=f'{ROOT}/.toolchain/bin:{os.environ["PATH"]}')
     def run(what, cmd, seconds, cwd):
         try:
             r = subprocess.run(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=seconds, preexec_fn=limits)
@@ -69,13 +73,13 @@ def one(t):
         (d / what).write_text(text)
         return r, text
     r, log = run("compile", [FTLR, a.library, f, d / "o"], 20, f.parent)
-    problems = [l.strip() for l in log.split("\n") if l.strip() and not l.startswith(("library ", "the library", "link "))]
+    problems = [l.strip() for l in log.split("\n") if l.strip() and not l.startswith(("library ", "the library", "link ", "object "))]
     first = next((l for l in problems if "a body that is not right: a bound" not in l), problems[0] if problems else "")
     if r is None or r.returncode or not (d / "o").exists():
         panic = next((l for l in problems if "panicked at" in l), None)
         k = problems.index(panic) if panic else 0
         return name, "no object", " ".join(problems[k:k + 2]) if panic else log if r is None else first
-    r, log = run("link", ["cc", "-o", d / "x", d / "o", helpers, "-lgcc_s", "-lm", f"-B{LLD}", "-fuse-ld=lld"], 20, d)
+    r, log = run("link", ["cc", "-o", d / "x", d / "o", *d.glob("o.*.o"), helpers, "-lgcc_s", "-lm", f"-B{LLD}", "-fuse-ld=lld"], 20, d)
     if r is None or r.returncode:
         return name, "no link", next((l for l in log.split("\n") if "undefined" in l), log.strip()[:150])
     r, log = run("run", [d / "x"], 10, d)
@@ -87,8 +91,8 @@ def one(t):
     want = f.with_suffix(".run.stdout")
     if want.exists() and want.read_bytes() != r.stdout:
         return name, "wrong", "other output"
-    for x in ("o", "x"):
-        (d / x).unlink()
+    for x in (d / "o", d / "x", *d.glob("o.*.o")):
+        x.unlink()
     return name, "pass with problems" if problems else "pass", first
 
 

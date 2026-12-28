@@ -22,8 +22,15 @@ fn main() {
                     .output()
                     .unwrap();
                 let error = String::from_utf8_lossy(&out.stderr);
-                // The number of the thread differs.
-                let lines: Vec<&str> = error.lines().filter(|l| !l.starts_with("thread")).collect();
+                // The number of the thread differs, and newer versions add ` (aligned to 8 bytes)`.
+                let lines: Vec<String> = error
+                    .lines()
+                    .filter(|l| !l.starts_with("thread"))
+                    .map(|l| match l.split_once(" (aligned to ") {
+                        Some((a, b)) => format!("{a}{}", &b[b.find(')').unwrap() + 1..]),
+                        None => l.to_string(),
+                    })
+                    .collect();
                 println!(
                     "{how}: {:?} {:?} {}",
                     out.status.code(),

@@ -271,22 +271,22 @@ impl<'a> Resolver<'a> {
         r.extend();
         r
     }
-    /// Makes room for as much again as there is.
-    pub fn reserve(&mut self) {
-        self.defs.reserve(self.defs.len());
-        self.scopes.reserve(self.scopes.len());
-        self.module_def.reserve(self.module_def.len());
-        self.names.reserve(self.names.len());
-        self.bindings.reserve(self.bindings.len());
-        self.imports.reserve(self.imports.len());
-        self.segments.reserve(self.segments.len());
-        self.cache.reserve(self.cache.len());
-        self.base.reserve(self.base.len());
-        self.res.reserve(self.res.len());
-        self.locals.reserve(self.locals.len());
-        self.captures.reserve(self.captures.len());
-        self.blocks.reserve(self.blocks.len());
-        self.around.reserve(self.around.len());
+    /// Makes room for more: one `part`th of what there is.
+    pub fn reserve(&mut self, part: usize) {
+        self.defs.reserve(self.defs.len() / part);
+        self.scopes.reserve(self.scopes.len() / part);
+        self.module_def.reserve(self.module_def.len() / part);
+        self.names.reserve(self.names.len() / part);
+        self.bindings.reserve(self.bindings.len() / part);
+        self.imports.reserve(self.imports.len() / part);
+        self.segments.reserve(self.segments.len() / part);
+        self.cache.reserve(self.cache.len() / part);
+        self.base.reserve(self.base.len() / part);
+        self.res.reserve(self.res.len() / part);
+        self.locals.reserve(self.locals.len() / part);
+        self.captures.reserve(self.captures.len() / part);
+        self.blocks.reserve(self.blocks.len() / part);
+        self.around.reserve(self.around.len() / part);
     }
     /// Collects the items of the crates that the session has since the last time, or since `new`.
     pub fn extend(&mut self) {
@@ -509,7 +509,9 @@ impl<'a> Resolver<'a> {
                 let root = if def.name == kw::self_ {
                     self.roots[krate as usize]
                 } else {
-                    let Some(&(_, d)) = self.externs[krate as usize].iter().find(|e| e.0 == def.name) else {
+                    let given = self.externs[krate as usize].iter().find(|e| e.0 == def.name).map(|e| e.1);
+                    // `#![feature(rustc_private)] extern crate libc;` is the one that the library uses.
+                    let Some(d) = given.or_else(|| self.of_the_library(def.name)) else {
                         return self.error(a, n.tok, "unknown crate");
                     };
                     d
@@ -798,11 +800,17 @@ impl<'a> Resolver<'a> {
                 return at;
             }
         }
-        if path.0 == path.1 && global {
+        if path.0 == path.1 && global && self.s.crates[krate].unit.edition != 2015 {
             return Res::NONE;
         }
-        // `use *` in edition 2015.
+        // `use *` and `use ::*` in edition 2015.
         if path.0 == path.1 { Res::new(To::Def(self.roots[krate]), 0) } else { at }
+    }
+    /// A crate that `std` uses, or one of those that it consists of.
+    fn of_the_library(&self, name: u32) -> Option<u32> {
+        let named = |n: &str| self.s.crates.iter().position(|c| c.unit.name == n);
+        let std = named("std")?;
+        named(self.s.names.get(name)).filter(|&k| k <= std).and_then(|k| self.roots.get(k)).copied()
     }
     fn krate(&self, krate: usize, name: u32) -> Res {
         let found = self.externs[krate].iter().find(|e| e.0 == name);
@@ -1005,7 +1013,7 @@ impl<'a> Resolver<'a> {
             // Exported macros are not in scopes yet.
             let name = self.segments[m.path.0 as usize..m.path.1 as usize].last();
             if !any && (glob || !name.is_some_and(|n| self.s.crates.iter().any(|c| c.macros.contains_key(n)))) {
-                self.error(m.ast, m.tok, "unresolved import");
+                self.error(m.ast, m.tok, "nothing to import with the name");
             }
         }
     }
@@ -1014,7 +1022,7 @@ impl<'a> Resolver<'a> {
         // A path may start with `::` or `<`.
         let kinds = &self.ast(a).tokens.kind;
         let tok = (tok as usize..kinds.len()).find(|&k| kinds[k] == ftl_syntax::lex::IDENT).map_or(tok, |k| k as u32);
-        self.errors.push(format!("{place}: {what}: {}{from}", self.s.names.get(self.ast(a).tokens.data[tok as usize])));
+        self.errors.push(format!("{place}: {what} `{}`{from}", self.s.names.get(self.ast(a).tokens.data[tok as usize])));
     }
 }
 

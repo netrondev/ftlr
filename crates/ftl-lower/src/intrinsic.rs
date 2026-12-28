@@ -242,7 +242,8 @@ impl F<'_, '_> {
                 let sig = ftl_ir::Sig { params: vec![ftl_ir::Param::Val(I::I64); 2], rets: vec![I::I64] };
                 Val::One(self.emit(Op::Call { callee: Callee::Sym(s), sig: Box::new(sig), args: args.into(), pad: 0 }, I::I64))
             }
-            "is_val_statically_known" | "ub_checks" | "overflow_checks" | "contract_checks" => Val::One(self.int(I::I8, 0)),
+            "overflow_checks" => Val::One(self.int(I::I8, self.l.c.r.s.checked as u64)),
+            "is_val_statically_known" | "ub_checks" | "contract_checks" => Val::One(self.int(I::I8, 0)),
             "likely" | "unlikely" => v(0),
             "select_unpredictable" => {
                 let p = self.temp(t);

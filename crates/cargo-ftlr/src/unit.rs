@@ -100,6 +100,23 @@ fn discard(records: &Path) {
     }
 }
 
+/// For work on ftlr: adds a line to the file that `FTLR_TIMES` names. Cargo would repeat messages in later builds.
+fn note_time(what: std::fmt::Arguments) {
+    if let Some(p) = std::env::var_os("FTLR_TIMES")
+        && let Ok(mut f) = std::fs::File::options().append(true).create(true).open(p)
+    {
+        let _ = std::io::Write::write_fmt(&mut f, format_args!("{what}\n"));
+    }
+}
+fn told<T>(what: &str, name: &str, step: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let r = step();
+    note_time(format_args!("{:6.1} ms {what} {name}", start.elapsed().as_secs_f64() * 1e3));
+    r
+}
+
+const TARGET: &str = "x86_64-unknown-linux-gnu";
+
 pub fn compile(rustc: &OsString, given: &[OsString]) -> ExitCode {
     let mut args = vec![std::env::current_dir().unwrap_or_default().display().to_string()];
     for a in given {
@@ -127,6 +144,10 @@ pub fn compile(rustc: &OsString, given: &[OsString]) -> ExitCode {
         }
         let e = Command::new(rustc).args(given).exec();
         fail(&format!("rustc does not start: {e}"));
+    }
+    crate::tell::as_asked(&note.args);
+    if let Some(t) = note.one("--target").filter(|t| *t != TARGET) {
+        fail(&format!("ftlr makes programs for {TARGET} only, not for {t}"));
     }
     note.env = std::env::vars_os()
         .filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?)))
@@ -184,9 +205,10 @@ fn unit(note: &Note, root: &Path) -> ExitCode {
     }
     let list = out.join(format!("{name}{extra}.d"));
     let lists = emit.contains(&"dep-info");
+    let hashed = note.all("-Z").any(|z| z == "checksum-hash-algorithm=blake3");
     if lists {
         made.push(list.clone());
-        write(&list, &sources(&files_of(root), &[], &made));
+        write(&list, &sources(&files_of(root), &[], &made, hashed));
     }
     // Once a crate is compiled it is known what it and those that it uses are made of.
     let tell = |b: &Built| {
@@ -196,7 +218,7 @@ fn unit(note: &Note, root: &Path) -> ExitCode {
             let mut names: Vec<&str> = b.uses.iter().filter_map(|u| if let Use::Variable(_, n) = u { Some(n.as_str()) } else { None }).collect();
             names.sort();
             names.dedup();
-            write(&list, &sources(&files, &names, &made));
+            write(&list, &sources(&files, &names, &made, hashed));
         }
     };
     if is_library {
@@ -222,28 +244,39 @@ fn unit(note: &Note, root: &Path) -> ExitCode {
             write(&made[0], &note.write());
         }
         if wanted {
-            let Some(built) = ftlr(note, &out, Make::Nothing) else { return ExitCode::FAILURE };
+            let Some(built) = ftlr(note, &out, Make::Nothing, false) else { return ExitCode::FAILURE };
             tell(&built);
         }
     }
     if link && !foreign.is_empty() && (primary || !is_library) {
-        let Some(built) = ftlr(note, &out, Make::Foreign) else { return ExitCode::FAILURE };
+        let Some(built) = ftlr(note, &out, Make::Foreign, false) else { return ExitCode::FAILURE };
         tell(&built);
         for f in &foreign {
             let _ = std::fs::remove_file(f);
-            if !(if f.extension().is_some_and(|e| e == "a") { archived(&built, f) } else { linked(&built, f, true) }) {
+            if !(if f.extension().is_some_and(|e| e == "a") { archived(&built, f) } else { is_done(linked(&built, f, true)) }) {
                 return ExitCode::FAILURE;
             }
         }
         discard(&built.records);
     }
+    if link && is_library && !primary {
+        // Nobody uses that of a dependency, but cargo builds the crate again if the file is not there.
+        foreign.iter().for_each(|f| write(f, &note.write()));
+    }
     if !is_program && !is_macro || !link && !is_macro {
         return ExitCode::SUCCESS;
     }
-    let Some(built) = ftlr(note, &out, Make::Program) else { return ExitCode::FAILURE };
-    tell(&built);
+    let Some(mut built) = ftlr(note, &out, Make::Program, false) else { return ExitCode::FAILURE };
     let exe = if is_macro { out.join(format!("{name}{extra}.macros")) } else { program };
-    if !linked(&built, &exe, false) {
+    let mut done = linked(&built, &exe, false);
+    // The functions of a crate that is a different one now can ask for what is not there any more.
+    if built.went_on && done.as_ref().is_err_and(|e| e.contains("/image-")) {
+        let Some(new) = ftlr(note, &out, Make::Program, true) else { return ExitCode::FAILURE };
+        built = new;
+        done = linked(&built, &exe, false);
+    }
+    tell(&built);
+    if !is_done(done) {
         return ExitCode::FAILURE;
     }
     if is_macro {
@@ -270,9 +303,7 @@ fn unit(note: &Note, root: &Path) -> ExitCode {
             }
         }
     }
-    if !built.kept.is_some_and(|k| k.done(&built.records, built.uses)) {
-        discard(&built.records);
-    }
+    discard(&built.records);
     ExitCode::SUCCESS
 }
 
@@ -308,8 +339,9 @@ fn files_of(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// What cargo reads to see whether a crate changed: files, and variables with their values.
-fn sources(files: &[PathBuf], names: &[&str], made: &[PathBuf]) -> String {
+/// What cargo reads to see whether a crate changed: files, and variables with their values. If the
+/// files are `hashed`, it compares what is in them rather than their times.
+fn sources(files: &[PathBuf], names: &[&str], made: &[PathBuf], hashed: bool) -> String {
     let escaped: Vec<String> = files.iter().map(|f| f.display().to_string().replace(' ', "\\ ")).collect();
     let mut s = String::new();
     for m in made {
@@ -321,6 +353,11 @@ fn sources(files: &[PathBuf], names: &[&str], made: &[PathBuf]) -> String {
     for n in names {
         let value = std::env::var(n).map(|v| format!("={}", v.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")));
         let _ = writeln!(s, "# env-dep:{n}{}", value.unwrap_or_default());
+    }
+    for f in files.iter().filter(|_| hashed) {
+        if let Ok(data) = std::fs::read(f) {
+            let _ = writeln!(s, "# checksum:blake3={} file_len:{} {}", crate::blake3::hash(&data), data.len(), f.display());
+        }
     }
     s
 }
@@ -340,6 +377,10 @@ fn label(file: &Path) -> Option<String> {
 struct Built {
     records: PathBuf,
     object: PathBuf,
+    /// Others that belong to the program.
+    objects: Vec<PathBuf>,
+    /// Whether some of these are from earlier builds.
+    went_on: bool,
     /// Arguments for the linker.
     link: Vec<String>,
     /// The names that code in other languages can use.
@@ -348,8 +389,6 @@ struct Built {
     bundled: Vec<String>,
     /// What the crate and those that it uses are made of.
     uses: Vec<Use>,
-    /// For the next build, if this one did not go on from the last one.
-    kept: Option<Kept>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -361,8 +400,9 @@ enum Make {
     Nothing,
 }
 
-/// Compiles a crate with all that it uses.
-fn ftlr(note: &Note, out: &Path, make: Make) -> Option<Built> {
+/// Compiles a crate with all that it uses, without earlier builds if it is to be `fresh`.
+fn ftlr(note: &Note, out: &Path, make: Make, fresh: bool) -> Option<Built> {
+    let start = std::time::SystemTime::now();
     let home = home::dir();
     let records = out.join(format!("{}{}.ftlr", note.name(), note.extra()));
     let _ = std::fs::remove_dir_all(&records);
@@ -436,7 +476,8 @@ fn ftlr(note: &Note, out: &Path, make: Make) -> Option<Built> {
             // As `--extern` names them.
             let id = |p: PathBuf| p.file_stem().map(|s| s.to_string_lossy()).map(|s| s[s.rfind('-').unwrap_or(0)..].trim_start_matches("lib").to_string());
             let externs = n.all("--extern").filter_map(|e| id(PathBuf::from(e.split_once('=')?.1))).collect();
-            parts.push(Part { hash, externs, stamp: kept::stamp((&n.args, &env), &files, out_dir.as_deref()) });
+            let is_fixed = files.first().is_some_and(|f| ["/registry/src/", "/git/checkouts/"].iter().any(|d| f.to_string_lossy().contains(d)));
+            parts.push(Part { hash, externs, stamp: kept::stamp((&n.args, &env), &files, out_dir.as_deref()), is_fixed });
         }
     }
     if is_macro {
@@ -461,43 +502,54 @@ fn ftlr(note: &Note, out: &Path, make: Make) -> Option<Built> {
         Make::Foreign => _ = c.env("FTL_SHARED", "1"),
         Make::Nothing => _ = c.env("FTL_CHECK", "1"),
     }
-    let mut kept = may_keep.then(|| {
+    let kept = may_keep.then(|| {
         // Cargo may empty the directory of the program before each build.
         let place = Path::new(&note.args[0]).join(note.codegen("incremental").map_or(out, Path::new));
         let mut h = std::hash::DefaultHasher::new();
         records.hash(&mut h);
         let dir = place.join(format!("{}-{:016x}.ftlr", note.name(), h.finish()));
-        Kept::new(dir, if note.extra().is_empty() { "-program" } else { note.extra() }, parts)
+        Kept::new(dir, parts, start)
     });
-    let from = kept.as_ref().and_then(|k| k.find());
-    if let Some((image, open)) = &from {
-        c.env("FTL_KEPT", image).env("FTL_CHANGED", open);
+    let (from, to) = kept.as_ref().map_or((None, None), |k| if fresh { k.start_over() } else { k.find() });
+    if let Some(f) = &from {
+        c.env("FTL_KEPT", &f.image).env("FTL_CHANGED", &f.open);
     }
-    let r = c.output().unwrap_or_else(|e| fail(&format!("ftlr does not start: {e}")));
-    eprint!("{}", String::from_utf8_lossy(&r.stderr));
+    if let Some(image) = &to {
+        c.env("FTL_KEEP", image);
+    }
+    let r = told("compiling", note.name(), || c.output()).unwrap_or_else(|e| fail(&format!("ftlr does not start: {e}")));
+    crate::tell::messages(&String::from_utf8_lossy(&r.stderr));
     if !r.status.success() {
         // A signal, or a panic.
         if matches!(r.status.code(), None | Some(101)) {
             c.env("FTL_TRACE", "1");
             let again = c.output().map_or(String::new(), |r| String::from_utf8_lossy(&r.stderr).into_owned());
             let place = again.lines().rev().find_map(|l| l.strip_prefix("in ")).map_or(String::new(), |p| format!(" in `{p}`"));
-            eprintln!(
-                "error: ftlr crashed on `{}`{place} ({}); this is a mistake in ftlr, and {} has what it was given",
+            crate::tell::error(&format!(
+                "ftlr crashed on `{}`{place} ({}); this is a mistake in ftlr, and {} has what it was given",
                 note.name(),
                 r.status,
                 records.display()
-            );
+            ));
         }
         return None;
     }
-    let mut uses = vec![];
+    let (mut uses, mut objects, mut lent, mut went_on, mut keeps) = (vec![], vec![], HashSet::new(), false, false);
     for l in String::from_utf8_lossy(&r.stdout).lines() {
         if let Some(l) = l.strip_prefix("link ") {
             link.push(format!("-l{l}"));
         } else if let Some(name) = l.strip_prefix("export ") {
             exports.push(name.to_string());
+        } else if let Some(o) = l.strip_prefix("object ") {
+            objects.push(o.into());
         } else if l == "kept" {
-            kept = None;
+            went_on = true;
+        } else if l == "keeps" {
+            keeps = true;
+        } else if let Some(h) = l.strip_prefix("lent ") {
+            lent.insert(h.to_string());
+        } else if l.starts_with("library ") {
+            note_time(format_args!("  {l}"));
         } else if let Some((of, path)) = l.strip_prefix("read ").and_then(|l| l.split_once(' ')) {
             // Cargo looks after build scripts, and a file that is missing would always be a change to it.
             let (path, dir) = (PathBuf::from(path), given.get(of).and_then(|g| g.0.as_ref()));
@@ -511,15 +563,16 @@ fn ftlr(note: &Note, out: &Path, make: Make) -> Option<Built> {
             uses.push(Use::Variable(of.into(), name.into()));
         }
     }
-    match (&kept, from) {
-        (Some(k), Some((image, _))) => k.forget(&image),
-        (None, Some((_, open))) if kept::waits() => eprintln!("ftlr: went on from an image without {open}"),
-        _ => {}
+    if let Some(f) = from.filter(|_| went_on && kept::waits()) {
+        eprintln!("ftlr: went on from an image without {}", f.open);
+    }
+    if let Some(k) = kept {
+        k.done(&uses, to.as_deref().filter(|_| keeps), &lent);
     }
     if make == Make::Nothing {
         discard(&records);
     }
-    Some(Built { records, object, link, exports, bundled, uses, kept })
+    Some(Built { records, object, objects, went_on, link, exports, bundled, uses })
 }
 
 /// An argument as `cc` reads it from a file.
@@ -530,6 +583,9 @@ fn quoted(a: &str) -> String {
 /// Packs a library for other languages into an archive, with the libraries in C that it uses.
 fn archived(built: &Built, to: &Path) -> bool {
     let mut script = "create all.a\naddmod program.o\n".to_string();
+    for name in built.objects.iter().filter_map(|o| o.file_name()) {
+        let _ = writeln!(script, "addmod {}", name.to_string_lossy());
+    }
     let folders: Vec<&str> = built.link.iter().filter_map(|l| l.strip_prefix("-L")).collect();
     for (k, l) in built.bundled.iter().enumerate() {
         // `ar` does not take every character in names.
@@ -544,15 +600,21 @@ fn archived(built: &Built, to: &Path) -> bool {
     let r = Command::new("ar").arg("-M").current_dir(&built.records).stdin(given).output().unwrap_or_else(|e| fail(&format!("`ar` does not start: {e}")));
     let made = built.records.join("all.a");
     if !r.status.success() || !made.exists() {
-        eprintln!("error: `ar` failed\n{}", String::from_utf8_lossy(&r.stderr));
+        crate::tell::error(&format!("`ar` failed\n{}", String::from_utf8_lossy(&r.stderr)));
         return false;
     }
     std::fs::rename(made, to).unwrap_or_else(|e| fail(&format!("{} cannot be written: {e}", to.display())));
     true
 }
 
-fn linked(built: &Built, exe: &Path, shared: bool) -> bool {
+/// Tells an error of `linked`.
+fn is_done(r: Result<(), String>) -> bool {
+    r.inspect_err(|e| crate::tell::error(&format!("linking with `cc` failed\n{e}"))).is_ok()
+}
+
+fn linked(built: &Built, exe: &Path, shared: bool) -> Result<(), String> {
     let mut args = vec!["-o".to_string(), exe.display().to_string(), built.object.display().to_string()];
+    args.extend(built.objects.iter().map(|o| o.display().to_string()));
     if shared {
         // Only what has `#[no_mangle]` or `#[export_name]` is seen from outside.
         let names: String = built.exports.iter().map(|e| format!("\"{e}\"; ")).collect();
@@ -579,12 +641,9 @@ fn linked(built: &Built, exe: &Path, shared: bool) -> bool {
     } else {
         c.args(args);
     }
-    match c.output() {
-        Ok(r) if r.status.success() => true,
-        Ok(r) => {
-            eprintln!("error: linking with `cc` failed\n{}", String::from_utf8_lossy(&r.stderr));
-            false
-        }
+    match told("linking", &exe.display().to_string(), || c.output()) {
+        Ok(r) if r.status.success() => Ok(()),
+        Ok(r) => Err(String::from_utf8_lossy(&r.stderr).into_owned()),
         Err(e) => fail(&format!("`cc` does not start: {e}")),
     }
 }

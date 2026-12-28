@@ -398,7 +398,7 @@ impl<'a> Low<'a> {
             return s.clone();
         }
         let mut out = vec![];
-        if let Kind::Dyn(tr, own, _) = self.c.t.kind(object) {
+        if let Kind::Dyn(tr, own, ..) = self.c.t.kind(object) {
             let mut l = vec![object];
             l.extend_from_slice(self.c.t.get(own));
             let l = self.c.t.list(&l);
@@ -414,7 +414,7 @@ impl<'a> Low<'a> {
                     let xs = self.c.t.get(l)[1..].to_vec();
                     let own = self.c.t.list(&xs);
                     // What associated types are has no influence on the table.
-                    out.push(Slot::Super(self.c.t.make(Kind::Dyn(t, own, EMPTY))));
+                    out.push(Slot::Super(self.c.t.make(Kind::Dyn(t, own, EMPTY, Binds::default()))));
                 }
             }
         }
@@ -452,13 +452,13 @@ impl<'a> Low<'a> {
     }
     /// The place of another trait's table, if it is not the same.
     pub fn super_slot(&mut self, object: Ty, to: Ty) -> Option<usize> {
-        let (Kind::Dyn(a, x, _), Kind::Dyn(b, y, _)) = (self.c.t.kind(object), self.c.t.kind(to)) else { return None };
+        let (Kind::Dyn(a, x, ..), Kind::Dyn(b, y, ..)) = (self.c.t.kind(object), self.c.t.kind(to)) else { return None };
         if a == b && x == y || b == 0 {
             return None;
         }
         self.slots(object)
             .iter()
-            .position(|s| matches!(s, Slot::Super(t) if matches!(self.c.t.kind(*t), Kind::Dyn(c, z, _) if c == b && z == y)))
+            .position(|s| matches!(s, Slot::Super(t) if matches!(self.c.t.kind(*t), Kind::Dyn(c, z, ..) if c == b && z == y)))
             .map(|k| k + 3)
     }
     pub fn table(&mut self, t: Ty, object: Ty) -> Data {

@@ -1,6 +1,7 @@
 //! Bodies after checking: every step that the language leaves out is written down, and everything
 //! has a type. This is what code is made from.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use ftl_syntax::Kind as K;
@@ -232,7 +233,7 @@ pub struct Tree {
     pub root: Id,
     /// The type of each local.
     pub locals: Vec<(u32, Ty)>,
-    pub problems: Vec<(u32, u32, &'static str)>,
+    pub problems: Vec<(u32, u32, Cow<'static, str>)>,
     /// The tree and node of what may panic, by the number of its expression, which goes up.
     pub at: Vec<(Id, u32, u32)>,
     /// Blocks and `if`s that macros of a crate with another edition wrote, with that edition.

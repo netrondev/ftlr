@@ -29,7 +29,7 @@ fn resolve(test: &str, crates: &[(&str, &str)]) -> Vec<String> {
     let show = |a: u32, tok: u32| {
         let t = &s.asts[a as usize].tokens;
         let line = s.locate(t.start[tok as usize]);
-        format!("{}:{}", line.rsplit(':').next().unwrap(), s.names.get(t.data[tok as usize]))
+        format!("{}:{}", line.rsplit(':').nth(1).unwrap_or("?"), s.names.get(t.data[tok as usize]))
     };
     for a in s.crates.last().unwrap().asts.clone() {
         let ast = &s.asts[a as usize];
@@ -126,5 +126,5 @@ fn what_is_left_to_type_checking() {
 fn unknown_names_are_reported() {
     let r = resolve("unknown", &[("a", "use nowhere::X;\nfn f() { y; }")]);
     let text = r.join("\n");
-    assert!(text.contains("a.rs:1: unresolved import: X") && text.contains("a.rs:2: unresolved: y"), "{text}");
+    assert!(text.contains("a.rs:1:14: nothing to import with the name `X`") && text.contains("a.rs:2:10: cannot find `y`"), "{text}");
 }

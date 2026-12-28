@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
+use std::thread::JoinHandle;
 
 use ftl_ir::{Function, Packed, Sym};
 
@@ -28,6 +29,7 @@ pub struct Helper {
     to: SyncSender<Vec<Work>>,
     from: Receiver<Vec<Work>>,
     refs: VecDeque<Vec<Sym>>,
+    thread: JoinHandle<()>,
 }
 
 impl Helper {
@@ -48,8 +50,13 @@ impl Helper {
                 }
             }
         };
-        std::thread::Builder::new().stack_size(1 << 26).spawn(run).ok()?;
-        Some(Helper { now: vec![], to, from, refs: VecDeque::new() })
+        let thread = std::thread::Builder::new().stack_size(1 << 26).spawn(run).ok()?;
+        Some(Helper { now: vec![], to, from, refs: VecDeque::new(), thread })
+    }
+    /// Waits for the end of the thread, for the process to have only one when it is copied.
+    pub fn end(self) {
+        drop(self.to);
+        let _ = self.thread.join();
     }
     pub fn add(&mut self, s: Sym, f: Box<Function>, done: impl FnMut(Sym, Box<Packed>)) {
         self.now.push(Work { s, f, packed: None, refs: vec![] });

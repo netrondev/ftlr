@@ -50,6 +50,6 @@ of this license.
 
 ## Rust
 
-ftlr does not contain code of [Rust](https://github.com/rust-lang/rust). It reads the source of the standard
-library that comes with the installed toolchain (the component `rust-src`), and compiles the parts that a
-program uses into it, as rustc does. The standard library is licensed under Apache 2.0 or MIT.
+ftlr does not contain code of [Rust](https://github.com/rust-lang/rust). It downloads the source of the standard
+library from the Rust project when it is first needed (the component `rust-src` of one nightly version), and compiles the
+parts that a program uses into it, as rustc does. The standard library is licensed under Apache 2.0 or MIT.

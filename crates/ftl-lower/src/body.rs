@@ -608,7 +608,9 @@ impl<'x, 'a> F<'x, 'a> {
             _ => {
                 let t = self.ty(id);
                 if !change && let Some(s) = self.promoted(id) {
-                    let addr = self.emit(Op::SymAddr(s), I::I64);
+                    let l = self.layout(t);
+                    // As with rustc, what has no size has no place either.
+                    let addr = if l.size == 0 { self.word(l.align as u64) } else { self.emit(Op::SymAddr(s), I::I64) };
                     return self.at_addr(addr, t);
                 }
                 let addr = self.temp(t);
@@ -985,7 +987,7 @@ impl<'x, 'a> F<'x, 'a> {
                     Kind::FnPtr(..) => {
                         let p = self.scalar(*f);
                         let vals = self.args_of(args);
-                        let c = matches!(self.kind(ft), Kind::FnPtr(_, true));
+                        let c = matches!(self.kind(ft), Kind::FnPtr(_, true, _));
                         self.call_value(Callee::Ptr(p), vals, t, to, c)
                     }
                     Kind::Closure(n, _) => {
@@ -1453,7 +1455,7 @@ impl<'x, 'a> F<'x, 'a> {
     /// Reads data that never changes.
     pub fn data(&mut self, s: Sym, t: Ty) -> Val {
         let known = |l: &Low, at: u64, i: I| {
-            let ftl_ir::Def::Data(d) = &l.m.syms[s.idx()].def else { return None };
+            let d = l.data(s)?;
             if d.relocs.iter().any(|r| r.at < at + i.size() as u64 && at < r.at + 8) {
                 return None;
             }
@@ -1465,7 +1467,7 @@ impl<'x, 'a> F<'x, 'a> {
         let one = |f: &mut Self, at: u64, i: I| match known(f.l, at, i) {
             Some(v) => f.int(i, v),
             None => {
-                let ftl_ir::Def::Data(d) = &f.l.m.syms[s.idx()].def else {
+                let Some(d) = f.l.data(s) else {
                     f.problem("a constant without a value");
                     return f.int(i, 0);
                 };
@@ -1897,7 +1899,7 @@ impl<'x, 'a> F<'x, 'a> {
         if let Kind::FnPtr(..) = self.kind(ft) {
             let p = self.scalar(f);
             let vals = self.args_of(args);
-            let c = matches!(self.kind(ft), Kind::FnPtr(_, true));
+            let c = matches!(self.kind(ft), Kind::FnPtr(_, true, _));
             return self.call_value(Callee::Ptr(p), vals, t, to, c);
         }
         let sized = self.layout(ft).sized;

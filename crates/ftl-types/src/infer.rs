@@ -247,8 +247,8 @@ impl Cx<'_> {
             Kind::Var(w) => f(w),
             Kind::Ref(_, x) | Kind::Ptr(_, x) | Kind::Slice(x) | Kind::Pat(x, _) => self.any_var(x, f),
             Kind::Array(x, n) => self.any_var(x, f) || self.any_var(n, f),
-            Kind::Adt(_, l) | Kind::Tuple(l) | Kind::FnDef(_, l) | Kind::Closure(_, l) | Kind::FnPtr(l, _) | Kind::Opaque(_, l) | Kind::Assoc(_, l) => all(l),
-            Kind::Dyn(_, l, m) => all(l) || all(m),
+            Kind::Adt(_, l) | Kind::Tuple(l) | Kind::FnDef(_, l) | Kind::Closure(_, l) | Kind::FnPtr(l, ..) | Kind::Opaque(_, l) | Kind::Assoc(_, l) => all(l),
+            Kind::Dyn(_, l, m, _) => all(l) || all(m),
             _ => false,
         }
     }
@@ -315,12 +315,13 @@ impl Cx<'_> {
             (Kind::Pat(x, p), Kind::Pat(y, q)) => p == q && self.unify(x, y),
             (Kind::Array(x, m), Kind::Array(y, n)) => self.unify(x, y) && self.unify(m, n),
             (Kind::Tuple(l), Kind::Tuple(m)) => lists(self, l, m),
-            (Kind::FnPtr(l, c), Kind::FnPtr(m, d)) => c == d && lists(self, l, m),
+            // Lifetimes are not compared.
+            (Kind::FnPtr(l, c, _), Kind::FnPtr(m, d, _)) => c == d && lists(self, l, m),
             (Kind::FnDef(d, l), Kind::FnDef(e, m)) | (Kind::Closure(d, l), Kind::Closure(e, m)) | (Kind::Opaque(d, l), Kind::Opaque(e, m)) => {
                 d == e && lists(self, l, m)
             }
             (Kind::Assoc(d, l), Kind::Assoc(e, m)) => d == e && lists(self, l, m),
-            (Kind::Dyn(d, l, x), Kind::Dyn(e, m, y)) => {
+            (Kind::Dyn(d, l, x, _), Kind::Dyn(e, m, y, _)) => {
                 d == e && lists(self, l, m) && (x == y || self.autos_of(x) == self.autos_of(y) && (x.1 != y.1 || lists(self, x, y)))
             }
             (Kind::Opaque(n, l), _) if self.revealing => self.reveal(n, l).is_some_and(|a| self.unify(a, b)),
@@ -679,7 +680,7 @@ impl Cx<'_> {
                     Some(p) => Projected::Ty(p[1]),
                     None => {
                         // What the trait says about those that it needs.
-                        let Kind::Dyn(t, own, _) = this else { return Projected::Rigid };
+                        let Kind::Dyn(t, own, ..) = this else { return Projected::Rigid };
                         let mut first = vec![self.t.at(args, 0)];
                         first.extend_from_slice(self.t.get(own));
                         let first = self.t.list(&first);
@@ -1129,7 +1130,7 @@ impl Cx<'_> {
             }
             from = self.taken_from(k);
         }
-        if let Kind::Dyn(t, own, equal) = k {
+        if let Kind::Dyn(t, own, equal, _) = k {
             let mut first = vec![this];
             first.extend_from_slice(self.t.get(own));
             let first = self.t.list(&first);
@@ -1428,7 +1429,7 @@ impl Cx<'_> {
                 let ret = self.instantiate(s.ret, l);
                 Some((self.t.list(&xs), ret))
             }
-            Kind::FnPtr(l, _) => {
+            Kind::FnPtr(l, ..) => {
                 let xs = self.t.get(l).to_vec();
                 let n = xs.len() - 1;
                 Some((self.t.list(&xs[..n]), xs[n]))
